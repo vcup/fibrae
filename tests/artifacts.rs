@@ -61,6 +61,7 @@ fn abi(target: &str, pointer_width: u16) -> AbiDescriptor {
 
 #[test]
 fn prepare_publish_acquire_and_retire_with_a_real_cdylib() {
+  let _guard = serialize();
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let id = ArtifactId::new("fixture").expect("id");
   let descriptor = descriptor("fixture", abi(std::env::consts::ARCH, usize::BITS as u16));
@@ -82,6 +83,7 @@ fn prepare_publish_acquire_and_retire_with_a_real_cdylib() {
 
 #[test]
 fn abi_mismatch_is_rejected_before_initialization() {
+  let _guard = serialize();
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let bad = descriptor(
     "bad-abi",
@@ -94,6 +96,7 @@ fn abi_mismatch_is_rejected_before_initialization() {
 
 #[test]
 fn trust_policy_rejects_a_disallowed_digest() {
+  let _guard = serialize();
   let policy = TrustPolicy {
     allowed_digests: vec!["only-this-digest".to_owned()],
     require_user_authorization: false,
@@ -110,6 +113,7 @@ fn trust_policy_rejects_a_disallowed_digest() {
 
 #[test]
 fn a_failed_prepare_leaves_the_published_generation_serving() {
+  let _guard = serialize();
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let id = ArtifactId::new("versioned").expect("id");
   let first = descriptor("versioned", abi(std::env::consts::ARCH, usize::BITS as u16));
@@ -138,6 +142,7 @@ fn a_failed_prepare_leaves_the_published_generation_serving() {
 
 #[test]
 fn publishing_a_new_generation_routes_new_leases_while_old_leases_drain() {
+  let _guard = serialize();
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let id = ArtifactId::new("rollover").expect("id");
   let (first, first_lease) = host
@@ -172,6 +177,7 @@ fn publishing_a_new_generation_routes_new_leases_while_old_leases_drain() {
 
 #[test]
 fn retiring_an_unknown_generation_is_an_error() {
+  let _guard = serialize();
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let id = ArtifactId::new("ghost").expect("id");
   let (first, lease) = host
@@ -190,4 +196,81 @@ fn retiring_an_unknown_generation_is_an_error() {
   assert_ne!(other, first);
   drop(lease);
   drop(other_lease);
+}
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serialize() -> std::sync::MutexGuard<'static, ()> {
+  ENV_LOCK
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn event_log_path(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir().join(format!("around-artifacts-{name}-{}", std::process::id()));
+  let _ = std::fs::create_dir_all(&dir);
+  let path = dir.join("events.log");
+  let _ = std::fs::remove_file(&path);
+  path
+}
+
+fn events(path: &std::path::Path) -> Vec<String> {
+  std::fs::read_to_string(path)
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[test]
+fn deinit_runs_only_after_the_last_lease_is_released() {
+  let _guard = serialize();
+  let log = event_log_path("deinit_order");
+  // SAFETY: tests in this process run single-threaded for this fixture log
+  // and clean up the variable before returning.
+  unsafe { std::env::set_var("AROUND_ARTIFACT_EVENT_LOG", &log) };
+  let host = ArtifactHost::new(TrustPolicy::local_same_user());
+  let id = ArtifactId::new("lifecycle").expect("id");
+  let (generation, prepare_lease) = host
+    .prepare(descriptor(
+      "lifecycle",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect("prepare");
+  assert_eq!(events(&log), vec!["init".to_owned()]);
+  host.publish(&id, generation).expect("publish");
+  let lease_a = host.acquire(&id).expect("lease a");
+  let lease_b = host.acquire(&id).expect("lease b");
+  host.retire(&id, generation).expect("retire");
+  assert_eq!(events(&log), vec!["init".to_owned()]);
+  drop(lease_a);
+  assert_eq!(events(&log), vec!["init".to_owned()]);
+  drop(lease_b);
+  assert_eq!(events(&log), vec!["init".to_owned()]);
+  drop(prepare_lease);
+  assert_eq!(events(&log), vec!["init".to_owned(), "deinit".to_owned()]);
+  assert_eq!(host.state(&id, generation), Some(ArtifactState::Retired));
+  unsafe { std::env::remove_var("AROUND_ARTIFACT_EVENT_LOG") };
+}
+
+#[test]
+fn failed_init_leaves_no_generation_and_does_not_touch_published_state() {
+  let _guard = ENV_LOCK.lock().expect("env lock");
+  let log = event_log_path("init_failure");
+  unsafe { std::env::set_var("AROUND_ARTIFACT_EVENT_LOG", &log) };
+  unsafe { std::env::set_var("AROUND_ARTIFACT_FAIL_INIT", "1") };
+  let host = ArtifactHost::new(TrustPolicy::local_same_user());
+  let id = ArtifactId::new("failing").expect("id");
+  let error = host
+    .prepare(descriptor(
+      "failing",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect_err("init failure");
+  assert!(matches!(error, ArtifactError::InitFailed(_)));
+  assert_eq!(events(&log), vec!["init".to_owned()]);
+  assert!(host.artifact_ids().is_empty());
+  assert_eq!(host.published(&id), None);
+  unsafe { std::env::remove_var("AROUND_ARTIFACT_FAIL_INIT") };
+  unsafe { std::env::remove_var("AROUND_ARTIFACT_EVENT_LOG") };
 }
