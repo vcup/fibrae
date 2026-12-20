@@ -1,0 +1,20 @@
+[package]
+name = "around-artifacts"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Generic native artifact host: generations, leases, ABI validation, and trust"
+
+[lints]
+workspace = true
+
+[dependencies]
+libloading = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
