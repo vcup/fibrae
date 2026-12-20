@@ -23,9 +23,21 @@ fn fixture_path() -> PathBuf {
       .join("libaround_artifacts_test_fixture.so"),
     target_dir
       .join("debug")
+      .join("deps")
+      .join("libaround_artifacts_test_fixture.so"),
+    target_dir
+      .join("debug")
       .join("libaround_artifacts_test_fixture.dylib"),
     target_dir
       .join("debug")
+      .join("deps")
+      .join("libaround_artifacts_test_fixture.dylib"),
+    target_dir
+      .join("debug")
+      .join("around_artifacts_test_fixture.dll"),
+    target_dir
+      .join("debug")
+      .join("deps")
       .join("around_artifacts_test_fixture.dll"),
   ];
   candidates
