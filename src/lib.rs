@@ -172,11 +172,7 @@ pub type ReleaseFn = unsafe extern "C" fn(ctx: *mut std::ffi::c_void);
 
 /// An owned native library plus its validated descriptor.
 pub struct LoadedArtifact {
-  #[expect(
-    dead_code,
-    reason = "holding the library keeps its mapped symbols alive until retirement"
-  )]
-  library: libloading::Library,
+  library: Arc<libloading::Library>,
   descriptor: ArtifactDescriptor,
   deinit: Option<unsafe extern "C" fn()>,
 }
@@ -238,6 +234,23 @@ impl ArtifactLease {
   /// The generation this lease pins.
   pub fn generation(&self) -> ArtifactGeneration {
     self.generation
+  }
+
+  /// Run a provider callback with the generation library while the lease is
+  /// held. The host lock is released before the callback runs.
+  pub fn with_library<R>(
+    &self,
+    callback: impl FnOnce(&libloading::Library) -> R,
+  ) -> Result<R, ArtifactError> {
+    let library = {
+      let entry = self.entry.lock();
+      entry
+        .loaded
+        .as_ref()
+        .map(|artifact| Arc::clone(&artifact.library))
+    }
+    .ok_or_else(|| ArtifactError::LoadFailed("artifact library is no longer resident".into()))?;
+    Ok(callback(&library))
   }
 
   /// Explicitly release the lease; idempotent.
@@ -367,8 +380,10 @@ impl ArtifactHost {
       descriptor.source.path.clone().ok_or_else(|| {
         ArtifactError::LoadFailed("artifact source has no filesystem path".into())
       })?;
-    let library = unsafe { libloading::Library::new(&path) }
-      .map_err(|error| ArtifactError::LoadFailed(error.to_string()))?;
+    let library = Arc::new(
+      unsafe { libloading::Library::new(&path) }
+        .map_err(|error| ArtifactError::LoadFailed(error.to_string()))?,
+    );
     let init = resolve_optional_init(&library)?;
     let deinit = resolve_optional_deinit(&library)?;
     if let Some(init) = init {
@@ -456,6 +471,35 @@ impl ArtifactHost {
     let generation = record
       .published
       .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
+    let entry_arc = record
+      .generations
+      .get(&generation)
+      .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
+    let mut entry = entry_arc.lock();
+    if entry.state != ArtifactState::Published {
+      return Err(ArtifactError::NoPublishedGeneration(id.as_str().to_owned()));
+    }
+    entry.leases += 1;
+    drop(entry);
+    Ok(ArtifactLease {
+      generation,
+      entry: Arc::clone(entry_arc),
+      released: false,
+    })
+  }
+
+  /// Acquire a lease on one specific generation, typically the generation a
+  /// bridge provider was created from. Only a published generation serves new
+  /// acquisitions; a retiring or retired generation rejects them.
+  pub fn acquire_at(
+    &self,
+    id: &ArtifactId,
+    generation: ArtifactGeneration,
+  ) -> Result<ArtifactLease, ArtifactError> {
+    let artifacts = self.artifacts.lock();
+    let record = artifacts
+      .get(id)
+      .ok_or_else(|| ArtifactError::UnknownArtifact(id.as_str().to_owned()))?;
     let entry_arc = record
       .generations
       .get(&generation)

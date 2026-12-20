@@ -324,3 +324,66 @@ fn unloaded_is_reported_after_the_last_lease_completes_retirement() {
   assert_eq!(host.unloaded(&id, generation), Some(true));
   assert_eq!(host.state(&id, generation), Some(ArtifactState::Retired));
 }
+
+#[test]
+fn a_lease_can_resolve_symbols_without_holding_the_host_lock() {
+  let _guard = serialize();
+  let host = ArtifactHost::new(TrustPolicy::local_same_user());
+  let id = ArtifactId::new("symbols").expect("id");
+  let (generation, lease) = host
+    .prepare(descriptor(
+      "symbols",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect("prepare");
+  let value = lease
+    .with_library(|library| {
+      let symbol = unsafe { library.get::<unsafe extern "C" fn() -> usize>(b"fixture_entry\0") }
+        .expect("fixture_entry symbol");
+      let function = *symbol;
+      unsafe { function() }
+    })
+    .expect("with_library");
+  assert_eq!(value, 42);
+  host.publish(&id, generation).expect("publish");
+  host.retire(&id, generation).expect("retire");
+  drop(lease);
+  assert!(lease_unavailable(&host, &id, generation));
+}
+
+fn lease_unavailable(
+  host: &ArtifactHost,
+  id: &ArtifactId,
+  generation: around_artifacts::ArtifactGeneration,
+) -> bool {
+  let retired = host.state(id, generation) == Some(ArtifactState::Retired);
+  retired && host.unloaded(id, generation) == Some(true)
+}
+
+#[test]
+fn acquire_at_rejects_a_retiring_generation_and_accepts_a_published_one() {
+  let _guard = serialize();
+  let host = ArtifactHost::new(TrustPolicy::local_same_user());
+  let id = ArtifactId::new("pinned").expect("id");
+  let (generation, prepare_lease) = host
+    .prepare(descriptor(
+      "pinned",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect("prepare");
+  let error = host
+    .acquire_at(&id, generation)
+    .expect_err("prepared generation cannot be acquired");
+  assert!(matches!(error, ArtifactError::NoPublishedGeneration(_)));
+  host.publish(&id, generation).expect("publish");
+  let pinned = host.acquire_at(&id, generation).expect("acquire pinned");
+  assert_eq!(pinned.generation(), generation);
+  host.retire(&id, generation).expect("retire");
+  let error = host
+    .acquire_at(&id, generation)
+    .expect_err("retiring generation cannot be acquired");
+  assert!(matches!(error, ArtifactError::NoPublishedGeneration(_)));
+  drop(pinned);
+  drop(prepare_lease);
+  assert_eq!(host.state(&id, generation), Some(ArtifactState::Retired));
+}
