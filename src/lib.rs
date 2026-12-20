@@ -255,6 +255,7 @@ impl ArtifactLease {
       entry.leases = entry.leases.saturating_sub(1);
       if entry.state == ArtifactState::Retiring && entry.leases == 0 {
         entry.state = ArtifactState::Retired;
+        entry.unloaded = true;
         entry.loaded.take()
       } else {
         None
@@ -431,9 +432,12 @@ impl ArtifactHost {
       .get(&generation)
       .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
     let mut entry = entry.lock();
-    if entry.state != ArtifactState::Prepared {
+    if !matches!(
+      entry.state,
+      ArtifactState::Prepared | ArtifactState::Published
+    ) {
       return Err(ArtifactError::InvalidDescriptor(format!(
-        "generation {} is not prepared (state {:?})",
+        "generation {} cannot be published (state {:?})",
         generation.get(),
         entry.state
       )));
@@ -452,11 +456,11 @@ impl ArtifactHost {
     let generation = record
       .published
       .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let entry = record
+    let entry_arc = record
       .generations
       .get(&generation)
       .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let mut entry = entry.lock();
+    let mut entry = entry_arc.lock();
     if entry.state != ArtifactState::Published {
       return Err(ArtifactError::NoPublishedGeneration(id.as_str().to_owned()));
     }
@@ -464,7 +468,7 @@ impl ArtifactHost {
     drop(entry);
     Ok(ArtifactLease {
       generation,
-      entry: Arc::clone(entry_arc(record, generation)),
+      entry: Arc::clone(entry_arc),
       released: false,
     })
   }
@@ -496,6 +500,7 @@ impl ArtifactHost {
       entry.state = ArtifactState::Retiring;
       if entry.leases == 0 {
         entry.state = ArtifactState::Retired;
+        entry.unloaded = true;
         entry.loaded.take()
       } else {
         None
@@ -539,18 +544,20 @@ impl ArtifactHost {
     Some(entry.leases)
   }
 
+  /// Whether the generation library has been released (best effort).
+  pub fn unloaded(&self, id: &ArtifactId, generation: ArtifactGeneration) -> Option<bool> {
+    let artifacts = self.artifacts.lock();
+    let record = artifacts.get(id)?;
+    let entry = record.generations.get(&generation)?.lock();
+    Some(entry.unloaded())
+  }
+
   /// All known artifact IDs.
   pub fn artifact_ids(&self) -> Vec<ArtifactId> {
     self.artifacts.lock().keys().cloned().collect()
   }
 }
 
-fn entry_arc(
-  record: &ArtifactRecord,
-  generation: ArtifactGeneration,
-) -> &Arc<Mutex<ArtifactEntry>> {
-  &record.generations[&generation]
-}
 fn release_loaded(artifact: LoadedArtifact) {
   if let Some(deinit) = artifact.deinit {
     unsafe { deinit() };

@@ -274,3 +274,53 @@ fn failed_init_leaves_no_generation_and_does_not_touch_published_state() {
   unsafe { std::env::remove_var("AROUND_ARTIFACT_FAIL_INIT") };
   unsafe { std::env::remove_var("AROUND_ARTIFACT_EVENT_LOG") };
 }
+
+#[test]
+fn a_resident_generation_can_be_republished_as_rollback() {
+  let _guard = serialize();
+  let host = ArtifactHost::new(TrustPolicy::local_same_user());
+  let id = ArtifactId::new("rollback").expect("id");
+  let (first, first_lease) = host
+    .prepare(descriptor(
+      "rollback",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect("prepare first");
+  host.publish(&id, first).expect("publish first");
+  let (second, second_lease) = host
+    .prepare(descriptor(
+      "rollback",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect("prepare second");
+  host.publish(&id, second).expect("publish second");
+  assert_eq!(host.published(&id), Some(second));
+  host.publish(&id, first).expect("rollback to first");
+  assert_eq!(host.published(&id), Some(first));
+  let lease = host.acquire(&id).expect("acquire rolled-back");
+  assert_eq!(lease.generation(), first);
+  assert_eq!(host.unloaded(&id, first), Some(false));
+  drop(lease);
+  drop(first_lease);
+  drop(second_lease);
+}
+
+#[test]
+fn unloaded_is_reported_after_the_last_lease_completes_retirement() {
+  let _guard = serialize();
+  let host = ArtifactHost::new(TrustPolicy::local_same_user());
+  let id = ArtifactId::new("unloaded-report").expect("id");
+  let (generation, prepare_lease) = host
+    .prepare(descriptor(
+      "unloaded-report",
+      abi(std::env::consts::ARCH, usize::BITS as u16),
+    ))
+    .expect("prepare");
+  assert_eq!(host.unloaded(&id, generation), Some(false));
+  host.publish(&id, generation).expect("publish");
+  host.retire(&id, generation).expect("retire");
+  assert_eq!(host.unloaded(&id, generation), Some(false));
+  drop(prepare_lease);
+  assert_eq!(host.unloaded(&id, generation), Some(true));
+  assert_eq!(host.state(&id, generation), Some(ArtifactState::Retired));
+}
