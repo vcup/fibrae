@@ -42,6 +42,11 @@ impl ArtifactGeneration {
   pub fn get(self) -> u64 {
     self.0
   }
+
+  /// Construct a generation number for host bookkeeping and diagnostics.
+  pub fn from_u64(generation: u64) -> Self {
+    Self(generation)
+  }
 }
 
 /// Explicit ABI identity verified before initialization.
