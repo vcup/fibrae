@@ -10,33 +10,53 @@ use around_artifacts::{
 };
 
 fn fixture_path() -> PathBuf {
-  let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-  let target_dir = dir
-    .parent()
-    .expect("crates dir")
-    .parent()
-    .expect("workspace root")
-    .join("target");
+  // Respect an alternate cargo target directory (`CARGO_TARGET_DIR`, or the
+  // target dir selected by `--target-dir`/config) so the fixture is found when
+  // tests run outside the default in-tree target. The current test executable
+  // lives in `<target>/<profile>/deps`, which is the most reliable anchor.
+  let mut target_dir = std::env::current_exe().expect("current exe");
+  assert!(target_dir.pop(), "deps dir");
+  let profile = target_dir
+    .file_name()
+    .map(|name| name.to_os_string())
+    .unwrap_or_default();
+  assert!(target_dir.pop(), "profile dir");
+  let target_dir = if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+    target_dir
+  } else {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let default = dir
+      .parent()
+      .expect("crates dir")
+      .parent()
+      .expect("workspace root")
+      .join("target");
+    if default.join(&profile).exists() {
+      default
+    } else {
+      target_dir
+    }
+  };
   let candidates = [
     target_dir
-      .join("debug")
+      .join(&profile)
       .join("libaround_artifacts_test_fixture.so"),
     target_dir
-      .join("debug")
+      .join(&profile)
       .join("deps")
       .join("libaround_artifacts_test_fixture.so"),
     target_dir
-      .join("debug")
+      .join(&profile)
       .join("libaround_artifacts_test_fixture.dylib"),
     target_dir
-      .join("debug")
+      .join(&profile)
       .join("deps")
       .join("libaround_artifacts_test_fixture.dylib"),
     target_dir
-      .join("debug")
+      .join(&profile)
       .join("around_artifacts_test_fixture.dll"),
     target_dir
-      .join("debug")
+      .join(&profile)
       .join("deps")
       .join("around_artifacts_test_fixture.dll"),
   ];
