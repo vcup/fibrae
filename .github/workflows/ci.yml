@@ -1,0 +1,64 @@
+name: fibrae
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - name: Reject tabs in authored Rust and examples
+        run: |
+          if grep -rIn --include='*.rs' --include='*.kdl' --include='*.yaml' --include='*.yml' $'\t' crates docs examples README.md CONTEXT.md AGENTS.md; then
+            echo "tabs found in authored files" >&2
+            exit 1
+          fi
+        continue-on-error: false
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          components: clippy
+      - run: cargo fetch --locked
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check VERSION matches workspace crates
+        run: |
+          version=$(cat VERSION)
+          grep -q "version = \"$version\"" Cargo.toml
+          for manifest in crates/*/Cargo.toml; do
+            grep -q 'version.workspace = true' "$manifest"
+          done
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources advisories
