@@ -6,7 +6,7 @@ authors.workspace = true
 repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "fibrae workspace crate"
+description = "Headless plugin manager: planning, install, activation, rollback, configuration, and history"
 
 [lints]
 workspace = true
@@ -17,6 +17,12 @@ fibrae-abi = { workspace = true }
 fibrae-artifacts = { workspace = true }
 fibrae-config = { workspace = true }
 fibrae-distribution = { workspace = true }
+semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-semver = { workspace = true }
+
+[dev-dependencies]
+fibrae-artifacts-test-fixture = { workspace = true }
+fibrae-kdl = { workspace = true }
+fibrae-yaml = { workspace = true }
+tempfile = { workspace = true }

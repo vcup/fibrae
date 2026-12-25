@@ -57,6 +57,14 @@ impl ArtifactId {
   }
 }
 
+impl std::str::FromStr for ArtifactId {
+  type Err = AbiError;
+
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
+    Self::new(value)
+  }
+}
+
 impl fmt::Display for ArtifactId {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(&self.0)
@@ -65,6 +73,7 @@ impl fmt::Display for ArtifactId {
 
 /// Explicit ABI identity verified before initialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AbiDescriptor {
   /// ABI version understood by the host.
   pub version: u32,

@@ -99,6 +99,9 @@ dependencies = [
 [[package]]
 name = "fibrae-abi"
 version = "0.0.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "fibrae-artifacts"
@@ -137,6 +140,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -145,6 +149,7 @@ version = "0.0.0"
 dependencies = [
  "fibrae-config",
  "kdl",
+ "serde_json",
  "tempfile",
 ]
 
@@ -155,11 +160,15 @@ dependencies = [
  "fibrae",
  "fibrae-abi",
  "fibrae-artifacts",
+ "fibrae-artifacts-test-fixture",
  "fibrae-config",
  "fibrae-distribution",
+ "fibrae-kdl",
+ "fibrae-yaml",
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -168,6 +177,7 @@ version = "0.0.0"
 dependencies = [
  "fibrae-config",
  "oneyaml",
+ "serde_json",
  "tempfile",
 ]
 
@@ -410,6 +420,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "serde"

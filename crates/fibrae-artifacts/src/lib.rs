@@ -550,6 +550,22 @@ impl ArtifactHost {
   pub fn artifact_ids(&self) -> Vec<ArtifactId> {
     self.artifacts.lock().keys().cloned().collect()
   }
+
+  /// State and lease count of every generation for an artifact.
+  pub fn generations(&self, id: &ArtifactId) -> Vec<(ArtifactGeneration, ArtifactState, usize)> {
+    let artifacts = self.artifacts.lock();
+    let Some(record) = artifacts.get(id) else {
+      return Vec::new();
+    };
+    record
+      .generations
+      .iter()
+      .map(|(generation, entry)| {
+        let entry = entry.lock();
+        (*generation, entry.state, entry.leases)
+      })
+      .collect()
+  }
 }
 
 fn release_loaded(artifact: LoadedArtifact) {

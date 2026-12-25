@@ -6,17 +6,20 @@ authors.workspace = true
 repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "fibrae workspace crate"
+description = "Signed package manifests, verification, sources, and an immutable installed-package store"
 
 [lints]
 workspace = true
 
 [dependencies]
-fibrae-abi = { workspace = true }
-fibrae-config = { workspace = true, features = ["serde"] }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+fibrae-abi = { workspace = true, features = ["serde"] }
+fibrae-config = { workspace = true, features = ["serde"] }
 ring = { workspace = true }
-semver = { workspace = true }
+semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

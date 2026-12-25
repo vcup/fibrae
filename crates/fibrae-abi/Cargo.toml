@@ -11,4 +11,9 @@ description = "Generic native artifact identity, ABI descriptor, and hook conven
 [lints]
 workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { workspace = true, optional = true }
