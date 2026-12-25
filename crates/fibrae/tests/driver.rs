@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use around_runtime::{
+use fibrae::{
   Action, DiagnosticKind, Lifecycle, Plugin, PluginDescriptor, PluginError, Runtime, RuntimeError,
 };
 use support::{Consumer, Log, ManualExecutor, Provider, THING};
@@ -111,7 +111,7 @@ fn mount_drains_through_the_driver() {
 #[test]
 fn reentrant_handle_call_returns_structured_error() {
   struct Reentrant {
-    handle: std::sync::Mutex<Option<around_runtime::RuntimeHandle>>,
+    handle: std::sync::Mutex<Option<fibrae::RuntimeHandle>>,
     observed: Arc<std::sync::Mutex<Option<RuntimeError>>>,
   }
   impl Plugin for Reentrant {
@@ -119,7 +119,7 @@ fn reentrant_handle_call_returns_structured_error() {
       PluginDescriptor::new("reentrant", &[], &[])
     }
 
-    fn apply(&self, _ctx: &mut around_runtime::Context<'_>) -> Result<(), PluginError> {
+    fn apply(&self, _ctx: &mut fibrae::Context<'_>) -> Result<(), PluginError> {
       let guard = self.handle.lock().expect("lock");
       let handle = guard.as_ref().expect("handle installed");
       let error = handle.snapshot().expect_err("re-entrant call must fail");
@@ -162,7 +162,7 @@ fn plugin_callback_runs_without_a_kernel_lock() {
     fn descriptor(&self) -> PluginDescriptor {
       PluginDescriptor::new("probe", &[], &[])
     }
-    fn apply(&self, _ctx: &mut around_runtime::Context<'_>) -> Result<(), PluginError> {
+    fn apply(&self, _ctx: &mut fibrae::Context<'_>) -> Result<(), PluginError> {
       self.ran.store(true, Ordering::SeqCst);
       Ok(())
     }
@@ -297,7 +297,7 @@ fn task_effect_drains_after_cancel() {
   let error = runtime
     .run_until_quiescent(100)
     .expect_err("unfinished task blocks quiescence");
-  assert_eq!(error, around_runtime::RunError::WaitingOnTasks);
+  assert_eq!(error, fibrae::RunError::WaitingOnTasks);
   assert!(!runtime.is_quiescent());
   assert!(
     runtime
@@ -343,7 +343,7 @@ fn flush_reports_progress() {
   assert!(report.steps >= 2);
   assert_eq!(
     runtime.step(),
-    around_runtime::StepOutcome {
+    fibrae::StepOutcome {
       action: None,
       pending_tasks: 0,
     }
@@ -411,7 +411,7 @@ fn no_plugin_callback_runs_under_a_kernel_lock() {
     fn descriptor(&self) -> PluginDescriptor {
       PluginDescriptor::new("probe", &[], &[])
     }
-    fn apply(&self, ctx: &mut around_runtime::Context<'_>) -> Result<(), PluginError> {
+    fn apply(&self, ctx: &mut fibrae::Context<'_>) -> Result<(), PluginError> {
       let _ = ctx.realm_of(THING.id());
       ctx.diagnose("probe ran");
       self.done.store(true, Ordering::SeqCst);
@@ -456,7 +456,7 @@ fn step_matches_the_driver_on_bounded_traces() {
         .fibers
         .iter()
         .find(|fiber| fiber.plugin == "provider")
-        .map(|fiber| around_runtime::Fiber::from_id(fiber.id))
+        .map(|fiber| fibrae::Fiber::from_id(fiber.id))
         .expect("provider present"),
     )
     .expect("retire provider");

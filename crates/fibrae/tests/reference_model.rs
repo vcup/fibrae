@@ -19,16 +19,16 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use around_runtime::{Action, Lifecycle, Runtime, RuntimeError};
+use fibrae::{Action, Lifecycle, Runtime, RuntimeError};
 use support::{Comp, Log, Rng, Scripted};
 
-const KEYS: [around_runtime::KeyId; 3] = [
+const KEYS: [fibrae::KeyId; 3] = [
   support::THING.id(),
   support::OTHER.id(),
   support::TERTIARY.id(),
 ];
 
-fn key_index(key: around_runtime::KeyId) -> u8 {
+fn key_index(key: fibrae::KeyId) -> u8 {
   KEYS
     .iter()
     .position(|candidate| *candidate == key)
@@ -499,7 +499,7 @@ fn compare(runtime: &Runtime, model: &Model, context: &str) {
 fn drive_one(runtime: &mut Runtime, model: &mut Model, seed: u64) {
   let log = Log::new();
   let mut rng = Rng::new(seed);
-  let mut handles: BTreeMap<u64, around_runtime::Fiber> = BTreeMap::new();
+  let mut handles: BTreeMap<u64, fibrae::Fiber> = BTreeMap::new();
   for step in 0..240 {
     let choice = rng.below(10);
     let context = format!("seed {seed} step {step}");

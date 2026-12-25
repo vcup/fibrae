@@ -1,0 +1,14 @@
+[package]
+name = "fibrae-abi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Generic native artifact identity, ABI descriptor, and hook conventions"
+
+[lints]
+workspace = true
+
+[dependencies]

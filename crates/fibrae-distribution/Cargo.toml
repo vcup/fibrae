@@ -1,0 +1,22 @@
+[package]
+name = "fibrae-distribution"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "fibrae workspace crate"
+
+[lints]
+workspace = true
+
+[dependencies]
+fibrae-abi = { workspace = true }
+fibrae-config = { workspace = true, features = ["serde"] }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+ring = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

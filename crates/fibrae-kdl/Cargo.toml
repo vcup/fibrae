@@ -1,0 +1,19 @@
+[package]
+name = "fibrae-kdl"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "fibrae workspace crate"
+
+[lints]
+workspace = true
+
+[dependencies]
+fibrae-config = { workspace = true }
+kdl = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

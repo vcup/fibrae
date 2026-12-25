@@ -7,15 +7,10 @@
 
 mod support;
 
-use around_runtime::{
-  Action, DiagnosticKind, Lifecycle, MountOptions, Realm, Runtime, RuntimeError,
-};
+use fibrae::{Action, DiagnosticKind, Lifecycle, MountOptions, Realm, Runtime, RuntimeError};
 use support::{BothConsumer, Consumer, Failing, Log, OTHER, Provider, THING};
 
-fn mount_and_drain(
-  runtime: &mut Runtime,
-  plugin: around_runtime::PluginRef,
-) -> around_runtime::Fiber {
+fn mount_and_drain(runtime: &mut Runtime, plugin: fibrae::PluginRef) -> fibrae::Fiber {
   let fiber = runtime.mount(plugin).expect("mount");
   runtime.run_until_quiescent(10_000).expect("quiesce");
   fiber
@@ -218,15 +213,12 @@ fn duplicate_provision_is_rejected() {
 #[test]
 fn duplicate_declaration_is_rejected() {
   struct Duplicate;
-  impl around_runtime::Plugin for Duplicate {
-    fn descriptor(&self) -> around_runtime::PluginDescriptor {
-      const DUP: &[around_runtime::KeyId] = &[THING.id(), THING.id()];
-      around_runtime::PluginDescriptor::new("duplicate", DUP, &[])
+  impl fibrae::Plugin for Duplicate {
+    fn descriptor(&self) -> fibrae::PluginDescriptor {
+      const DUP: &[fibrae::KeyId] = &[THING.id(), THING.id()];
+      fibrae::PluginDescriptor::new("duplicate", DUP, &[])
     }
-    fn apply(
-      &self,
-      _ctx: &mut around_runtime::Context<'_>,
-    ) -> Result<(), around_runtime::PluginError> {
+    fn apply(&self, _ctx: &mut fibrae::Context<'_>) -> Result<(), fibrae::PluginError> {
       Ok(())
     }
   }
@@ -240,15 +232,12 @@ fn duplicate_declaration_is_rejected() {
 #[test]
 fn duplicate_binding_in_one_activation_is_rejected() {
   struct Twice;
-  impl around_runtime::Plugin for Twice {
-    fn descriptor(&self) -> around_runtime::PluginDescriptor {
-      const PROVIDE: &[around_runtime::KeyId] = &[THING.id()];
-      around_runtime::PluginDescriptor::new("twice", &[], PROVIDE)
+  impl fibrae::Plugin for Twice {
+    fn descriptor(&self) -> fibrae::PluginDescriptor {
+      const PROVIDE: &[fibrae::KeyId] = &[THING.id()];
+      fibrae::PluginDescriptor::new("twice", &[], PROVIDE)
     }
-    fn apply(
-      &self,
-      ctx: &mut around_runtime::Context<'_>,
-    ) -> Result<(), around_runtime::PluginError> {
+    fn apply(&self, ctx: &mut fibrae::Context<'_>) -> Result<(), fibrae::PluginError> {
       let value: std::sync::Arc<dyn support::Thing> =
         std::sync::Arc::new(support::NamedThing::new("a"));
       ctx.provide(&THING, value.clone(), ())?;
@@ -351,7 +340,7 @@ fn failed_fiber_parks_without_retry() {
   assert_eq!(state.state, Lifecycle::Failed);
   assert_eq!(
     state.failure.as_ref().map(|failure| failure.kind),
-    Some(around_runtime::FailureKind::Activation)
+    Some(fibrae::FailureKind::Activation)
   );
   assert!(snapshot.quiescent);
 
@@ -501,7 +490,7 @@ fn panicking_plugin_is_contained() {
   assert_eq!(state.state, Lifecycle::Failed);
   assert_eq!(
     state.failure.as_ref().map(|failure| failure.kind),
-    Some(around_runtime::FailureKind::Panic)
+    Some(fibrae::FailureKind::Panic)
   );
   assert!(snapshot.quiescent);
   assert!(log.entries().contains(&"panic:inverse".to_owned()));

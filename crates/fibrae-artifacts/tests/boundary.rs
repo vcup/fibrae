@@ -1,6 +1,6 @@
 //! Dependency-boundary tests for the generic artifact host (ADR-0008).
 //!
-//! `around-artifacts` is consumer-agnostic: it owns native loading, ABI,
+//! `fibrae-artifacts` is consumer-agnostic: it owns native loading, ABI,
 //! generations, leases, and trust but must not depend on domain crates,
 //! the runtime, configuration formats, or the engine.
 
@@ -12,7 +12,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const CRATE: &str = "around-artifacts";
+const CRATE: &str = "fibrae-artifacts";
 
 fn workspace_root() -> PathBuf {
   let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -72,11 +72,12 @@ fn artifact_host_depends_on_loading_locking_and_tracing_only() {
   assert_eq!(
     normal,
     BTreeSet::from([
+      "fibrae-abi".to_owned(),
       "libloading".to_owned(),
       "parking_lot".to_owned(),
       "tracing".to_owned(),
     ]),
-    "around-artifacts is generic: native loading, locking, tracing only"
+    "fibrae-artifacts is generic: native loading, locking, tracing only"
   );
 }
 
@@ -86,6 +87,10 @@ fn artifact_host_has_no_domain_runtime_or_config_vocabulary() {
   let mut files = Vec::new();
   collect(&src, &mut files);
   let forbidden = [
+    "fibrae_config",
+    "fibrae_kdl",
+    "fibrae_yaml",
+    "fibrae_manager",
     "around_audio_api",
     "around_commands_api",
     "around_engine",

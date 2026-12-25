@@ -493,7 +493,7 @@ impl Runtime {
     let running = Arc::new(AtomicBool::new(true));
     let thread_running = Arc::clone(&running);
     thread::Builder::new()
-      .name("around-runtime-driver".to_owned())
+      .name("fibrae-driver".to_owned())
       .spawn(move || driver_loop(self, receiver, thread_running))?;
     Ok(RuntimeHandle { sender, running })
   }

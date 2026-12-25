@@ -8,23 +8,23 @@ static DEINIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static ENTRY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
-pub extern "C" fn around_artifact_init() -> i32 {
+pub extern "C" fn fibrae_artifact_init() -> i32 {
   INIT_CALLS.fetch_add(1, Ordering::SeqCst);
   log_event("init");
-  if std::env::var("AROUND_ARTIFACT_FAIL_INIT").is_ok() {
+  if std::env::var("FIBRAE_ARTIFACT_FAIL_INIT").is_ok() {
     return 1;
   }
   0
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn around_artifact_deinit() {
+pub extern "C" fn fibrae_artifact_deinit() {
   DEINIT_CALLS.fetch_add(1, Ordering::SeqCst);
   log_event("deinit");
 }
 
 fn log_event(event: &str) {
-  let Ok(path) = std::env::var("AROUND_ARTIFACT_EVENT_LOG") else {
+  let Ok(path) = std::env::var("FIBRAE_ARTIFACT_EVENT_LOG") else {
     return;
   };
   if let Ok(mut file) = std::fs::OpenOptions::new()

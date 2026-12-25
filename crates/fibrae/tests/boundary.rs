@@ -16,7 +16,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const KERNEL: &str = "around-runtime";
+const KERNEL: &str = "fibrae";
 
 /// Crates the kernel's dependency closure must never contain.
 const FORBIDDEN: &[&str] = &[
@@ -32,16 +32,15 @@ const FORBIDDEN: &[&str] = &[
   "serde_json",
   "tracing",
   "tracing-subscriber",
-  "around-core",
-  "around-engine",
-  "around-cli",
-  "around-codec-wav",
-  "around-codec-test-pcm",
-  "around-source-file",
-  "around-extensions",
-  "around-extensions-macros",
-  "around-extensions-test-plugin",
-  "around-audio-sdk",
+  "fibrae-config",
+  "fibrae-kdl",
+  "fibrae-yaml",
+  "fibrae-manager",
+  "fibrae-distribution",
+  "fibrae-abi",
+  "fibrae-artifacts",
+  "oneyaml",
+  "clap",
 ];
 
 /// Vocabulary that belongs to consumers, not to the kernel.
@@ -156,13 +155,13 @@ fn kernel_has_no_normal_dependencies() {
   let normal = dependency_names(kernel, &["normal", "build"]);
   assert!(
     normal.is_empty(),
-    "around-runtime must have no normal or build dependencies, found {normal:?}"
+    "fibrae must have no normal or build dependencies, found {normal:?}"
   );
   let dev = dependency_names(kernel, &["dev"]);
   assert_eq!(
     dev,
     BTreeSet::from(["serde_json".to_owned()]),
-    "around-runtime dev-dependencies are limited to serde_json for metadata tests"
+    "fibrae dev-dependencies are limited to serde_json for metadata tests"
   );
 }
 
@@ -173,14 +172,14 @@ fn kernel_dependency_closure_has_no_forbidden_crate() {
   for forbidden in FORBIDDEN {
     assert!(
       !closure.contains(*forbidden),
-      "around-runtime dependency closure contains forbidden crate {forbidden}"
+      "fibrae dependency closure contains forbidden crate {forbidden}"
     );
   }
   // The closure is empty of normal deps: only the kernel itself.
   assert_eq!(
     closure,
     BTreeSet::from([KERNEL.to_owned()]),
-    "around-runtime closure should contain only the kernel"
+    "fibrae closure should contain only the kernel"
   );
 }
 

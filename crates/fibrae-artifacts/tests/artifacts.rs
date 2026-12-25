@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use around_artifacts::{
+use fibrae_artifacts::{
   AbiDescriptor, ArtifactDescriptor, ArtifactError, ArtifactHost, ArtifactId, ArtifactSource,
   ArtifactState, TrustPolicy,
 };
@@ -40,31 +40,31 @@ fn fixture_path() -> PathBuf {
   let candidates = [
     target_dir
       .join(&profile)
-      .join("libaround_artifacts_test_fixture.so"),
+      .join("libfibrae_artifacts_test_fixture.so"),
     target_dir
       .join(&profile)
       .join("deps")
-      .join("libaround_artifacts_test_fixture.so"),
+      .join("libfibrae_artifacts_test_fixture.so"),
     target_dir
       .join(&profile)
-      .join("libaround_artifacts_test_fixture.dylib"),
-    target_dir
-      .join(&profile)
-      .join("deps")
-      .join("libaround_artifacts_test_fixture.dylib"),
-    target_dir
-      .join(&profile)
-      .join("around_artifacts_test_fixture.dll"),
+      .join("libfibrae_artifacts_test_fixture.dylib"),
     target_dir
       .join(&profile)
       .join("deps")
-      .join("around_artifacts_test_fixture.dll"),
+      .join("libfibrae_artifacts_test_fixture.dylib"),
+    target_dir
+      .join(&profile)
+      .join("fibrae_artifacts_test_fixture.dll"),
+    target_dir
+      .join(&profile)
+      .join("deps")
+      .join("fibrae_artifacts_test_fixture.dll"),
   ];
   candidates
     .into_iter()
     .find(|path| path.exists())
     .unwrap_or_else(|| {
-      panic!("artifact fixture not built; run `cargo build -p around-artifacts-test-fixture`")
+      panic!("artifact fixture not built; run `cargo build -p fibrae-artifacts-test-fixture`")
     })
 }
 
@@ -260,7 +260,7 @@ fn deinit_runs_only_after_the_last_lease_is_released() {
   let log = event_log_path("deinit_order");
   // SAFETY: tests in this process run single-threaded for this fixture log
   // and clean up the variable before returning.
-  unsafe { std::env::set_var("AROUND_ARTIFACT_EVENT_LOG", &log) };
+  unsafe { std::env::set_var("FIBRAE_ARTIFACT_EVENT_LOG", &log) };
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let id = ArtifactId::new("lifecycle").expect("id");
   let (generation, prepare_lease) = host
@@ -282,15 +282,15 @@ fn deinit_runs_only_after_the_last_lease_is_released() {
   drop(prepare_lease);
   assert_eq!(events(&log), vec!["init".to_owned(), "deinit".to_owned()]);
   assert_eq!(host.state(&id, generation), Some(ArtifactState::Retired));
-  unsafe { std::env::remove_var("AROUND_ARTIFACT_EVENT_LOG") };
+  unsafe { std::env::remove_var("FIBRAE_ARTIFACT_EVENT_LOG") };
 }
 
 #[test]
 fn failed_init_leaves_no_generation_and_does_not_touch_published_state() {
   let _guard = ENV_LOCK.lock().expect("env lock");
   let log = event_log_path("init_failure");
-  unsafe { std::env::set_var("AROUND_ARTIFACT_EVENT_LOG", &log) };
-  unsafe { std::env::set_var("AROUND_ARTIFACT_FAIL_INIT", "1") };
+  unsafe { std::env::set_var("FIBRAE_ARTIFACT_EVENT_LOG", &log) };
+  unsafe { std::env::set_var("FIBRAE_ARTIFACT_FAIL_INIT", "1") };
   let host = ArtifactHost::new(TrustPolicy::local_same_user());
   let id = ArtifactId::new("failing").expect("id");
   let error = host
@@ -303,8 +303,8 @@ fn failed_init_leaves_no_generation_and_does_not_touch_published_state() {
   assert_eq!(events(&log), vec!["init".to_owned()]);
   assert!(host.artifact_ids().is_empty());
   assert_eq!(host.published(&id), None);
-  unsafe { std::env::remove_var("AROUND_ARTIFACT_FAIL_INIT") };
-  unsafe { std::env::remove_var("AROUND_ARTIFACT_EVENT_LOG") };
+  unsafe { std::env::remove_var("FIBRAE_ARTIFACT_FAIL_INIT") };
+  unsafe { std::env::remove_var("FIBRAE_ARTIFACT_EVENT_LOG") };
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn a_lease_can_resolve_symbols_without_holding_the_host_lock() {
 fn lease_unavailable(
   host: &ArtifactHost,
   id: &ArtifactId,
-  generation: around_artifacts::ArtifactGeneration,
+  generation: fibrae_artifacts::ArtifactGeneration,
 ) -> bool {
   let retired = host.state(id, generation) == Some(ArtifactState::Retired);
   retired && host.unloaded(id, generation) == Some(true)

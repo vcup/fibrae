@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use around_runtime::executor::{Executor, TaskHandle};
-use around_runtime::{Context, Key, Plugin, PluginDescriptor, PluginError, PluginRef};
+use fibrae::executor::{Executor, TaskHandle};
+use fibrae::{Context, Key, Plugin, PluginDescriptor, PluginError, PluginRef};
 
 /// A service value used by the test plugins.
 pub trait Thing: Send + Sync {
@@ -61,7 +61,7 @@ impl Tag {
   }
 }
 
-impl around_runtime::InterceptMeta for Tag {
+impl fibrae::InterceptMeta for Tag {
   const EMPTY: Self = Self { value: 0 };
 
   fn merge(self, override_: Self) -> Self {
@@ -111,15 +111,15 @@ pub enum Which {
   Other,
 }
 
-const PROVIDE_THING: &[around_runtime::KeyId] = &[THING.id()];
-const PROVIDE_OTHER: &[around_runtime::KeyId] = &[OTHER.id()];
-const PROVIDE_TERTIARY: &[around_runtime::KeyId] = &[TERTIARY.id()];
-const INJECT_THING: &[around_runtime::KeyId] = &[THING.id()];
-const INJECT_OTHER: &[around_runtime::KeyId] = &[OTHER.id()];
-const INJECT_BOTH: &[around_runtime::KeyId] = &[THING.id(), OTHER.id()];
-const INJECT_TERTIARY: &[around_runtime::KeyId] = &[TERTIARY.id()];
-const INJECT_NONE: &[around_runtime::KeyId] = &[];
-const PROVIDE_NONE: &[around_runtime::KeyId] = &[];
+const PROVIDE_THING: &[fibrae::KeyId] = &[THING.id()];
+const PROVIDE_OTHER: &[fibrae::KeyId] = &[OTHER.id()];
+const PROVIDE_TERTIARY: &[fibrae::KeyId] = &[TERTIARY.id()];
+const INJECT_THING: &[fibrae::KeyId] = &[THING.id()];
+const INJECT_OTHER: &[fibrae::KeyId] = &[OTHER.id()];
+const INJECT_BOTH: &[fibrae::KeyId] = &[THING.id(), OTHER.id()];
+const INJECT_TERTIARY: &[fibrae::KeyId] = &[TERTIARY.id()];
+const INJECT_NONE: &[fibrae::KeyId] = &[];
+const PROVIDE_NONE: &[fibrae::KeyId] = &[];
 
 /// A provider plugin: provides one key with a named value and logs lifecycle.
 pub struct Provider {
@@ -150,7 +150,7 @@ impl Provider {
     })
   }
 
-  fn provide_keys(&self) -> &'static [around_runtime::KeyId] {
+  fn provide_keys(&self) -> &'static [fibrae::KeyId] {
     match self.which {
       Which::Thing => PROVIDE_THING,
       Which::Other => PROVIDE_OTHER,
@@ -173,7 +173,7 @@ impl Plugin for Provider {
     let log = self.log.clone();
     let name = self.name;
     ctx.effect("unload", move |_ctx| {
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push(format!("{name}:unload"));
@@ -227,7 +227,7 @@ impl Plugin for Consumer {
     let log = self.log.clone();
     let consumer = self.name;
     ctx.effect("unload", move |_ctx| {
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push(format!("{consumer}:unload:{name}"));
@@ -417,7 +417,7 @@ impl Plugin for RollbackPlugin {
     ctx.effect("first", move |_ctx| {
       log.push("rollback:first");
       let log = log.clone();
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push("rollback:inverse-first");
@@ -429,7 +429,7 @@ impl Plugin for RollbackPlugin {
     ctx.effect("second", move |_ctx| {
       log.push("rollback:second");
       let log = log.clone();
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push("rollback:inverse-second");
@@ -469,7 +469,7 @@ impl Plugin for EffectOrderPlugin {
     ctx.effect("first", move |_ctx| {
       log.push("order:first");
       let log = log.clone();
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push("order:inverse-first");
@@ -481,7 +481,7 @@ impl Plugin for EffectOrderPlugin {
     ctx.effect("second", move |_ctx| {
       log.push("order:second");
       let log = log.clone();
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push("order:inverse-second");
@@ -559,7 +559,7 @@ impl Plugin for PanicPlugin {
     ctx.provide(&THING, value, ())?;
     let log = self.log.clone();
     ctx.effect("inverse", move |_ctx| {
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push("panic:inverse");
@@ -648,7 +648,7 @@ impl Plugin for ChildSpawner {
 }
 
 /// An event key used by the event tests.
-pub const PING: around_runtime::EventKey<u32> = around_runtime::EventKey::new("test.ping");
+pub const PING: fibrae::EventKey<u32> = fibrae::EventKey::new("test.ping");
 
 /// A plugin that emits [`PING`] during activation.
 pub struct Emitter {
@@ -742,14 +742,14 @@ struct TwoStepIter {
   step: u32,
 }
 
-impl around_runtime::EffectIter for TwoStepIter {
-  fn next(&mut self, ctx: &mut Context<'_>) -> Result<around_runtime::Progress, PluginError> {
+impl fibrae::EffectIter for TwoStepIter {
+  fn next(&mut self, ctx: &mut Context<'_>) -> Result<fibrae::Progress, PluginError> {
     self.step += 1;
     let step = self.step;
     self.plugin.log.push(format!("two-step:step-{step}"));
     let log = self.plugin.log.clone();
     ctx.effect("step", move |_ctx| {
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push(format!("two-step:inverse-{step}"));
@@ -758,9 +758,9 @@ impl around_runtime::EffectIter for TwoStepIter {
       ))
     })?;
     if step == 1 {
-      Ok(around_runtime::Progress::Continue)
+      Ok(fibrae::Progress::Continue)
     } else {
-      Ok(around_runtime::Progress::Done)
+      Ok(fibrae::Progress::Done)
     }
   }
 }
@@ -770,7 +770,7 @@ impl Plugin for TwoStep {
     PluginDescriptor::new("two-step", INJECT_NONE, PROVIDE_NONE)
   }
 
-  fn effect_iter(self: Arc<Self>) -> Box<dyn around_runtime::EffectIter> {
+  fn effect_iter(self: Arc<Self>) -> Box<dyn fibrae::EffectIter> {
     Box::new(TwoStepIter {
       plugin: self,
       step: 0,
@@ -885,12 +885,7 @@ impl Comp {
   }
 
   /// The static key slices for the descriptor.
-  pub const fn key_slices(
-    self,
-  ) -> (
-    &'static [around_runtime::KeyId],
-    &'static [around_runtime::KeyId],
-  ) {
+  pub const fn key_slices(self) -> (&'static [fibrae::KeyId], &'static [fibrae::KeyId]) {
     match self {
       Self::Provider0 | Self::FailProvider => (INJECT_NONE, PROVIDE_THING),
       Self::Provider1 => (INJECT_NONE, PROVIDE_OTHER),
@@ -928,8 +923,8 @@ struct ScriptedIter {
   script: Vec<Iteration>,
 }
 
-impl around_runtime::EffectIter for ScriptedIter {
-  fn next(&mut self, ctx: &mut Context<'_>) -> Result<around_runtime::Progress, PluginError> {
+impl fibrae::EffectIter for ScriptedIter {
+  fn next(&mut self, ctx: &mut Context<'_>) -> Result<fibrae::Progress, PluginError> {
     let iteration = self.script.get(self.pos).cloned().unwrap_or(Iteration {
       provide: Vec::new(),
       raise: false,
@@ -945,7 +940,7 @@ impl around_runtime::EffectIter for ScriptedIter {
     let log = self.plugin.log.clone();
     let label = format!("{}:iter:{}", self.plugin.comp.name(), self.pos);
     ctx.effect("iteration", move |_ctx| {
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push(format!("{label}:inverse"));
@@ -962,9 +957,9 @@ impl around_runtime::EffectIter for ScriptedIter {
     }
     self.pos += 1;
     if self.pos >= self.script.len() {
-      Ok(around_runtime::Progress::Done)
+      Ok(fibrae::Progress::Done)
     } else {
-      Ok(around_runtime::Progress::Continue)
+      Ok(fibrae::Progress::Continue)
     }
   }
 }
@@ -975,7 +970,7 @@ impl Plugin for Scripted {
     PluginDescriptor::new(self.comp.name(), inject, provide)
   }
 
-  fn effect_iter(self: Arc<Self>) -> Box<dyn around_runtime::EffectIter> {
+  fn effect_iter(self: Arc<Self>) -> Box<dyn fibrae::EffectIter> {
     let script = self.comp.script();
     Box::new(ScriptedIter {
       plugin: self,
@@ -1013,7 +1008,7 @@ impl Plugin for LeakyProvider {
     ctx.provide(&THING, value, ())?;
     let log = self.log.clone();
     ctx.effect("leaky", move |_ctx| {
-      Ok(around_runtime::Effect::new(
+      Ok(fibrae::Effect::new(
         (),
         Box::new(move |_ctx| {
           log.push("leaky:inverse");
@@ -1057,8 +1052,8 @@ impl Rng {
 // Interception and realm inheritance test plugins
 // -------------------------------------------------------------------------
 
-const PROVIDE_TAGGED: &[around_runtime::KeyId] = &[TAGGED.id()];
-const INJECT_TAGGED: &[around_runtime::KeyId] = &[TAGGED.id()];
+const PROVIDE_TAGGED: &[fibrae::KeyId] = &[TAGGED.id()];
+const INJECT_TAGGED: &[fibrae::KeyId] = &[TAGGED.id()];
 
 /// A provider for [`TAGGED`] that stores [`Tag`] metadata.
 pub struct TaggedProvider {

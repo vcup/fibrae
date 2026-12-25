@@ -31,7 +31,7 @@ impl KeyId {
     }
   }
 
-  /// The stable, namespaced name of the key (for example `around.example.service`).
+  /// The stable, namespaced name of the key (for example `fibrae.example.service`).
   pub const fn name(self) -> &'static str {
     self.name
   }

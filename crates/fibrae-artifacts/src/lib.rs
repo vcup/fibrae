@@ -1,37 +1,17 @@
-//! around-artifacts: generic native artifact host (ADR-0008).
+//! Generic native artifact host.
 //!
 //! The host owns shared-library loading, ABI validation, generations, leases,
 //! trust gating, and best-effort release. It has no domain vocabulary: a
-//! codec, filter, source, or output bridge plugin translates artifact entries
-//! into its own domain catalog.
+//! consumer bridge plugin translates artifact entries into its own catalog.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use fibrae_abi::{AbiError, DEINIT_SYMBOL, INIT_SYMBOL};
 use parking_lot::Mutex;
 
-/// Stable artifact identity.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArtifactId(String);
-
-impl ArtifactId {
-  /// Create an artifact identity from a non-empty stable ID.
-  pub fn new(id: impl Into<String>) -> Result<Self, ArtifactError> {
-    let id = id.into();
-    if id.trim().is_empty() {
-      return Err(ArtifactError::InvalidDescriptor(
-        "artifact ID is empty".into(),
-      ));
-    }
-    Ok(Self(id))
-  }
-
-  /// The stable ID string.
-  pub fn as_str(&self) -> &str {
-    &self.0
-  }
-}
+pub use fibrae_abi::{AbiDescriptor, ArtifactId};
 
 /// Monotonic generation for one artifact identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,47 +29,12 @@ impl ArtifactGeneration {
   }
 }
 
-/// Explicit ABI identity verified before initialization.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AbiDescriptor {
-  /// ABI version understood by the host.
-  pub version: u32,
-  /// SDK/trait layout identity for the artifact interface.
-  pub interface: String,
-  /// Target triple the artifact was built for.
-  pub target: String,
-  /// Pointer width in bits.
-  pub pointer_width: u16,
-}
-
-impl AbiDescriptor {
-  /// The ABI version supported by this host build.
-  pub const CURRENT: u32 = 1;
-
-  /// Validate core ABI compatibility (version, target, pointer width).
-  pub fn validate(&self) -> Result<(), ArtifactError> {
-    if self.version != Self::CURRENT {
-      return Err(ArtifactError::AbiMismatch(format!(
-        "artifact ABI version {} does not match host ABI version {}",
-        self.version,
-        Self::CURRENT
-      )));
+impl From<AbiError> for ArtifactError {
+  fn from(error: AbiError) -> Self {
+    match error {
+      AbiError::InvalidId(message) => Self::InvalidDescriptor(message),
+      AbiError::AbiMismatch(message) => Self::AbiMismatch(message),
     }
-    if self.target != std::env::consts::ARCH {
-      return Err(ArtifactError::AbiMismatch(format!(
-        "artifact target `{}` does not match host `{}`",
-        self.target,
-        std::env::consts::ARCH
-      )));
-    }
-    let host_pointer_width = usize::BITS as u16;
-    if self.pointer_width != host_pointer_width {
-      return Err(ArtifactError::AbiMismatch(format!(
-        "artifact pointer width {} does not match host {}",
-        self.pointer_width, host_pointer_width
-      )));
-    }
-    Ok(())
   }
 }
 
@@ -616,7 +561,7 @@ fn release_loaded(artifact: LoadedArtifact) {
 fn resolve_optional_init(
   library: &libloading::Library,
 ) -> Result<Option<unsafe extern "C" fn() -> i32>, ArtifactError> {
-  let symbol = unsafe { library.get::<unsafe extern "C" fn() -> i32>(b"around_artifact_init\0") };
+  let symbol = unsafe { library.get::<unsafe extern "C" fn() -> i32>(INIT_SYMBOL) };
   match symbol {
     Ok(symbol) => {
       let function = *symbol;
@@ -629,7 +574,7 @@ fn resolve_optional_init(
 fn resolve_optional_deinit(
   library: &libloading::Library,
 ) -> Result<Option<unsafe extern "C" fn()>, ArtifactError> {
-  let symbol = unsafe { library.get::<unsafe extern "C" fn()>(b"around_artifact_deinit\0") };
+  let symbol = unsafe { library.get::<unsafe extern "C" fn()>(DEINIT_SYMBOL) };
   match symbol {
     Ok(symbol) => {
       let function = *symbol;

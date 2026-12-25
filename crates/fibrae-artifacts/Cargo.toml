@@ -1,5 +1,5 @@
 [package]
-name = "around-artifacts"
+name = "fibrae-artifacts"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -12,11 +12,12 @@ description = "Generic native artifact host: generations, leases, ABI validation
 workspace = true
 
 [dependencies]
+fibrae-abi = { workspace = true }
 libloading = { workspace = true }
 parking_lot = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-around-artifacts-test-fixture = { workspace = true }
+fibrae-artifacts-test-fixture = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

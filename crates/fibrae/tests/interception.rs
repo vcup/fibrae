@@ -7,12 +7,12 @@
 
 mod support;
 
-use around_runtime::{Lifecycle, MountOptions, Realm, Runtime};
+use fibrae::{Lifecycle, MountOptions, Realm, Runtime};
 use support::{
   Log, Provider, RealmReporter, THING, Tag, TaggedConsumer, TaggedProvider, TaggedSpawner,
 };
 
-fn state_of(runtime: &Runtime, fiber: around_runtime::Fiber) -> Lifecycle {
+fn state_of(runtime: &Runtime, fiber: fibrae::Fiber) -> Lifecycle {
   runtime
     .snapshot()
     .fibers

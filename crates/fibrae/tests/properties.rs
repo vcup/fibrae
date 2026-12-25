@@ -14,7 +14,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use around_runtime::{Lifecycle, Runtime};
+use fibrae::{Lifecycle, Runtime};
 use support::{Comp, Log, Rng, Scripted, THING};
 
 // -------------------------------------------------------------------------
@@ -236,7 +236,7 @@ fn get_and_set_follow_the_partial_function_laws() {
 fn check_invariants(runtime: &Runtime, context: &str) {
   let snapshot = runtime.snapshot();
   // Single-source discipline: one provider per key per realm (Def. 50).
-  let mut seen: Vec<(around_runtime::KeyId, around_runtime::Realm)> = Vec::new();
+  let mut seen: Vec<(fibrae::KeyId, fibrae::Realm)> = Vec::new();
   for provider in &snapshot.providers {
     let pair = (provider.key, provider.realm);
     assert!(
@@ -322,7 +322,7 @@ fn check_invariants(runtime: &Runtime, context: &str) {
 fn drive_random(runtime: &mut Runtime, seed: u64, steps: usize) {
   let log = Log::new();
   let mut rng = Rng::new(seed);
-  let mut handles: Vec<(u64, around_runtime::Fiber)> = Vec::new();
+  let mut handles: Vec<(u64, fibrae::Fiber)> = Vec::new();
   for step in 0..steps {
     let context = format!("seed {seed} step {step}");
     match rng.below(10) {
