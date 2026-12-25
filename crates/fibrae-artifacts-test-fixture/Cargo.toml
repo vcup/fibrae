@@ -1,0 +1,17 @@
+[package]
+name = "around-artifacts-test-fixture"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native artifact fixture for around-artifacts lifecycle tests"
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
