@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,8 +26,8 @@ use fibrae_config::{ConfigBinding, ConfigEdit, ConfigError, ConfigPath, ConfigSt
 use fibrae_distribution::{
   Candidate, Dependency, DistributionError, InstalledPackage, LocalPackage, Manifest,
   PackageSource, PackageStore, PolicyDecision, ResolutionError, Sources,
-  TrustPolicy as PackageTrustPolicy, VerificationReportRecord, digest_bytes, read_local_package,
-  resolve, verify_local_package,
+  TrustPolicy as PackageTrustPolicy, VerificationReportRecord, abi_compatible, digest_bytes,
+  read_local_package, resolve, verify_local_package,
 };
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -307,6 +308,10 @@ pub struct Plan {
   pub packages: Vec<PlannedPackage>,
   /// Confirmations the host must grant.
   pub confirmations: Vec<Confirmation>,
+  /// Non-fatal notes about the plan, such as a package that will be
+  /// reinstalled because its installed copy differs from the source.
+  #[serde(default)]
+  pub warnings: Vec<String>,
 }
 
 /// Host approval for a plan. The manager cannot authenticate a human; the
@@ -345,6 +350,13 @@ pub struct Event {
   pub message: String,
 }
 
+/// A sink for change events emitted by executed plans.
+pub trait EventSink: Send + Sync {
+  /// Receive one event. A panicking sink is ignored and does not poison
+  /// manager state.
+  fn emit(&self, event: &Event);
+}
+
 /// One durable history entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -363,6 +375,9 @@ pub struct HistoryEntry {
   /// Payload digest captured from verification.
   pub payload_digest: Option<String>,
 }
+
+/// Maximum number of history entries retained in memory and on disk.
+pub const HISTORY_LIMIT: usize = 1000;
 
 /// The result of an executed plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +419,111 @@ pub struct PluginView {
   pub dependencies: Vec<Dependency>,
   /// Whether the current manifest carries a configuration schema.
   pub has_config_schema: bool,
+  /// Whether one or more retired generations still have outstanding
+  /// artifact-host leases. Removal of such a generation waits for drain.
+  pub pending_retirement: bool,
+  /// Most recent durable history entry for this artifact, when any.
+  pub last_operation: Option<HistoryEntry>,
+}
+
+/// A summary of the manifest fields relevant to source discovery.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManifestSummary {
+  /// Entry names exposed by the payload.
+  pub entries: Vec<String>,
+  /// Capability labels declared by the payload.
+  pub capabilities: Vec<String>,
+  /// Required dependencies.
+  pub dependencies: Vec<Dependency>,
+  /// Conflicting artifact IDs.
+  pub conflicts: Vec<String>,
+}
+
+/// Dependency resolution state reported by a source scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DependencyStatus {
+  /// Every dependency resolves and no declared conflict applies.
+  Satisfied,
+  /// A dependency has no satisfying candidate.
+  Missing {
+    /// Required artifact ID.
+    id: String,
+    /// Unsatisfied requirement.
+    requirement: String,
+  },
+  /// Dependency constraints or declared conflicts cannot be satisfied.
+  Conflict {
+    /// First artifact ID.
+    left: String,
+    /// Conflicting artifact ID.
+    right: String,
+  },
+  /// Dependencies form a cycle.
+  Cycle {
+    /// Cycle path.
+    path: Vec<String>,
+  },
+  /// Multiple candidates provide a dependency version with different content.
+  Ambiguous {
+    /// Artifact ID.
+    id: String,
+    /// Conflicting version.
+    version: String,
+  },
+}
+
+impl DependencyStatus {
+  /// Whether dependencies are satisfied.
+  pub fn is_satisfied(&self) -> bool {
+    matches!(self, Self::Satisfied)
+  }
+
+  /// Stable resolution error code, when not satisfied.
+  pub fn code(&self) -> Option<&'static str> {
+    match self {
+      Self::Satisfied => None,
+      Self::Missing { .. } => Some("dependency_missing"),
+      Self::Conflict { .. } => Some("dependency_conflict"),
+      Self::Cycle { .. } => Some("dependency_cycle"),
+      Self::Ambiguous { .. } => Some("ambiguous_candidate"),
+    }
+  }
+}
+
+impl From<ResolutionError> for DependencyStatus {
+  fn from(error: ResolutionError) -> Self {
+    match error {
+      ResolutionError::Missing { id, requirement } => Self::Missing { id, requirement },
+      ResolutionError::Conflict { left, right } => Self::Conflict { left, right },
+      ResolutionError::Cycle { path } => Self::Cycle { path },
+      ResolutionError::Ambiguous { id, version } => Self::Ambiguous {
+        id,
+        version: version.to_string(),
+      },
+    }
+  }
+}
+
+/// A package discovered from configured sources without loading native code.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScannedPackage {
+  /// Artifact ID.
+  pub id: String,
+  /// Artifact version.
+  pub version: String,
+  /// Source the candidate came from.
+  pub source: PackageSource,
+  /// Summary of the manifest.
+  pub manifest: ManifestSummary,
+  /// Whether the declared ABI matches this host.
+  pub abi_ok: bool,
+  /// Whether verification and policy allowed the package.
+  pub allowed: bool,
+  /// Verification report captured without loading native code.
+  pub report: VerificationReportRecord,
+  /// Dependency resolution status.
+  pub dependency_status: DependencyStatus,
 }
 
 /// Kernel-side activation request.
@@ -450,6 +570,8 @@ pub struct ManagerConfig {
   pub lifecycle: Arc<dyn PluginLifecycle>,
   /// Optional format-neutral configuration store.
   pub config: Option<Arc<dyn ConfigStore>>,
+  /// Optional sink notified of events from executed plans.
+  pub events: Option<Arc<dyn EventSink>>,
 }
 
 struct Inner {
@@ -463,12 +585,26 @@ struct ActiveRecord {
   plugin: Box<dyn ActivePlugin>,
 }
 
+/// A generation retired by the manager whose artifact-host leases have not
+/// drained yet. A requested removal waits for it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredGeneration {
+  version: String,
+  generation: u64,
+  remove: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
   revision: u64,
   current: BTreeMap<String, String>,
   previous: BTreeMap<String, String>,
+  /// Retired generations whose leases have not drained. A requested removal
+  /// waits for its generation; [`Manager::reap`] completes it.
+  #[serde(default)]
+  retired: BTreeMap<String, Vec<RetiredGeneration>>,
   history: Vec<HistoryEntry>,
 }
 
@@ -487,6 +623,7 @@ pub struct Manager {
   sources: Sources,
   lifecycle: Arc<dyn PluginLifecycle>,
   config: Option<Arc<dyn ConfigStore>>,
+  events: Option<Arc<dyn EventSink>>,
   store: PackageStore,
   inner: Mutex<Inner>,
   busy: AtomicBool,
@@ -503,6 +640,7 @@ impl Manager {
       sources,
       lifecycle,
       config: config_store,
+      events,
     } = config;
     fs::create_dir_all(&root).map_err(io_error)?;
     let store = PackageStore::open(root.join("packages"))?;
@@ -514,6 +652,7 @@ impl Manager {
       sources,
       lifecycle,
       config: config_store,
+      events,
       store,
       inner: Mutex::new(Inner {
         state,
@@ -536,8 +675,64 @@ impl Manager {
     &self.host
   }
 
+  /// Discover and verify packages from configured sources without loading
+  /// native code. No artifact host generation is prepared.
+  pub fn scan_sources(&self) -> Result<Vec<ScannedPackage>, ManagerError> {
+    let candidates = self.sources.scan()?;
+    let installed = self.store.installed()?;
+    let manifests = scanned_manifests(&candidates, &installed);
+    let mut scanned = Vec::with_capacity(candidates.len());
+    for candidate in &candidates {
+      let directory = candidate
+        .directory
+        .as_ref()
+        .ok_or_else(|| ManagerError::InvalidRequest("candidate has no local directory".into()))?;
+      let local = read_local_package(directory)?;
+      let report = verify_local_package(&local, &self.trust)?;
+      let dependency_status = dependency_status_for(&local.manifest, &manifests, &installed);
+      scanned.push(ScannedPackage {
+        id: local.manifest.id.clone(),
+        version: local.manifest.version.to_string(),
+        source: candidate.source.clone(),
+        manifest: ManifestSummary {
+          entries: local.manifest.entries.clone(),
+          capabilities: local.manifest.capabilities.clone(),
+          dependencies: local.manifest.dependencies.clone(),
+          conflicts: local.manifest.conflicts.clone(),
+        },
+        abi_ok: abi_compatible(&local.manifest),
+        allowed: report.allowed(),
+        report: VerificationReportRecord::from(&report),
+        dependency_status,
+      });
+    }
+    Ok(scanned)
+  }
+
+  /// Return the snapshot view for one artifact ID.
+  pub fn inspect(&self, id: &str) -> Result<PluginView, ManagerError> {
+    self
+      .snapshot()?
+      .into_iter()
+      .find(|view| view.id == id)
+      .ok_or_else(|| ManagerError::NotInstalled(id.to_owned()))
+  }
+
   fn state(&self) -> State {
     self.inner.lock().expect("manager state lock").state.clone()
+  }
+
+  /// Refresh in-memory state from disk when no operation holds the state
+  /// lock. Another manager may have committed since this one last looked.
+  /// A busy lock leaves the cached state in place; the next `execute` will
+  /// re-read durable state and detect stale plans.
+  fn refresh_if_idle(&self) {
+    let Ok(_lock) = StateLock::acquire(&self.root) else {
+      return;
+    };
+    if let Ok(state) = load_state(&self.root) {
+      self.inner.lock().expect("manager state lock").state = state;
+    }
   }
 
   fn recover_journal(&self) -> Result<(), ManagerError> {
@@ -558,6 +753,7 @@ impl Manager {
       signer: None,
       payload_digest: None,
     });
+    trim_history(&mut state.history);
     write_state(&self.root, &state)?;
     fs::remove_file(&path).map_err(io_error)?;
     let mut inner = self.inner.lock().expect("manager state lock");
@@ -572,6 +768,7 @@ impl Manager {
 
   /// Read-only snapshot for a display layer.
   pub fn snapshot(&self) -> Result<Vec<PluginView>, ManagerError> {
+    self.refresh_if_idle();
     let state = self.state();
     let installed = self.store.installed()?;
     let inner = self.inner.lock().expect("manager state lock");
@@ -592,6 +789,8 @@ impl Manager {
         entries: Vec::new(),
         dependencies: Vec::new(),
         has_config_schema: false,
+        pending_retirement: false,
+        last_operation: None,
       });
       view.installed.push(record.manifest.version.to_string());
       if state.current.get(&id) == Some(&record.manifest.version.to_string()) {
@@ -606,6 +805,19 @@ impl Manager {
       if state.previous.get(&id) == Some(&record.manifest.version.to_string()) {
         view.previous = Some(record.manifest.version.to_string());
       }
+      if state
+        .retired
+        .get(&id)
+        .is_some_and(|entries| !entries.is_empty())
+      {
+        view.pending_retirement = true;
+      }
+      view.last_operation = state
+        .history
+        .iter()
+        .rev()
+        .find(|entry| entry.id == id)
+        .cloned();
     }
     for (id, active) in &inner.active {
       if let Some(view) = views.get_mut(id) {
@@ -632,12 +844,14 @@ impl Manager {
 
   /// Build a side-effect-free plan.
   pub fn plan(&self, request: Request) -> Result<Plan, ManagerError> {
+    self.refresh_if_idle();
     let state = self.state();
     let installed = self.store.installed()?;
     let candidates = self.sources.scan()?;
     let mut packages: Vec<PlannedPackage> = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
     let mut confirmations = BTreeSet::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     let installed_manifest =
       |id: &str, version: Option<&str>| -> Result<InstalledPackage, ManagerError> {
@@ -659,24 +873,27 @@ impl Manager {
 
     match &request {
       Request::Install { id, version } => {
-        let (manifest, directory) = select_candidate(&candidates, id, version.as_deref())?;
+        let (manifest, _directory) = select_candidate(&candidates, id, version.as_deref())?;
+        let manifests = candidate_manifests(&candidates, &installed);
         let resolved = resolve(
           &[Dependency {
             id: id.clone(),
             requirement: format!("={}", manifest.version),
           }],
-          &candidate_manifests(&candidates, &installed),
+          &manifests,
         )?;
+        check_conflicts(&resolved, &installed)?;
         for manifest in resolved {
           add_install_package(
             &self.trust,
             &candidates,
+            &installed,
             &manifest,
             &mut packages,
             &mut steps,
+            &mut warnings,
           )?;
         }
-        let _ = directory;
       }
       Request::Update { id } => {
         let current_version = match state.current.get(id) {
@@ -685,34 +902,37 @@ impl Manager {
             .map_err(|error| ManagerError::InvalidRequest(error.to_string()))?,
           None => installed_manifest(id, None)?.manifest.version,
         };
-        let candidates_for: Vec<&Candidate> = candidates
+        let matching: Vec<Candidate> = candidates
           .iter()
           .filter(|candidate| {
             candidate.manifest.id == *id && candidate.manifest.version > current_version
           })
+          .cloned()
           .collect();
-        let Some(candidate) = candidates_for
-          .iter()
-          .max_by(|left, right| left.manifest.version.cmp(&right.manifest.version))
-        else {
+        if matching.is_empty() {
           return Err(ManagerError::InvalidRequest(format!(
             "no update is available for `{id}`"
           )));
-        };
+        }
+        let (manifest, _directory) = select_matching(&matching, id, None)?;
+        let manifests = candidate_manifests(&candidates, &installed);
         let resolved = resolve(
           &[Dependency {
             id: id.clone(),
-            requirement: format!("={}", candidate.manifest.version),
+            requirement: format!("={}", manifest.version),
           }],
-          &candidate_manifests(&candidates, &installed),
+          &manifests,
         )?;
+        check_conflicts(&resolved, &installed)?;
         for manifest in &resolved {
           add_install_package(
             &self.trust,
             &candidates,
+            &installed,
             manifest,
             &mut packages,
             &mut steps,
+            &mut warnings,
           )?;
         }
         for manifest in &resolved {
@@ -732,6 +952,7 @@ impl Manager {
           }],
           &installed_manifests(&installed),
         )?;
+        check_conflicts(&resolved, &installed)?;
         for manifest in resolved {
           let record = installed_manifest(&manifest.id, Some(&manifest.version.to_string()))?;
           packages.push(planned_from_installed(&record));
@@ -819,6 +1040,7 @@ impl Manager {
       steps,
       packages,
       confirmations: confirmations.into_iter().collect(),
+      warnings,
     })
   }
 
@@ -847,7 +1069,11 @@ impl Manager {
     }
     let _busy = BusyGuard(&self.busy);
     let _lock = StateLock::acquire(&self.root)?;
-    let previous_state = self.state();
+    // Another manager may have committed while this one held stale memory.
+    // Re-read durable state under the lock so stale plans are detected across
+    // manager instances, not only within one instance.
+    let previous_state = load_state(&self.root)?;
+    self.inner.lock().expect("manager state lock").state = previous_state.clone();
     if plan.revision != previous_state.revision {
       return Err(ManagerError::StalePlan);
     }
@@ -870,9 +1096,16 @@ impl Manager {
         let mut state = self.inner.lock().expect("manager state lock").state.clone();
         state.revision = previous_state.revision + 1;
         state.history.append(&mut history);
+        trim_history(&mut state.history);
         write_state(&self.root, &state)?;
         self.inner.lock().expect("manager state lock").state = state.clone();
         let _ = fs::remove_file(self.root.join("journal.json"));
+        if let Some(sink) = &self.events {
+          for event in &events {
+            // A sink failure is isolated so it cannot poison manager state.
+            let _ = catch_unwind(AssertUnwindSafe(|| sink.emit(event)));
+          }
+        }
         Ok(OperationResult {
           revision: state.revision,
           events,
@@ -891,6 +1124,7 @@ impl Manager {
           signer: None,
           payload_digest: None,
         });
+        trim_history(&mut state.history);
         write_state(&self.root, &state)?;
         self.inner.lock().expect("manager state lock").state = state;
         let _ = fs::remove_file(self.root.join("journal.json"));
@@ -995,16 +1229,30 @@ impl Manager {
           let parsed = version
             .parse::<Version>()
             .map_err(|error| ManagerError::InvalidRequest(error.to_string()))?;
-          self.store.remove(&artifact_id, &parsed)?;
-          {
-            let mut inner = self.inner.lock().expect("manager state lock");
-            if inner.state.current.get(id) == Some(version) {
-              inner.state.current.remove(id);
-            }
-            if inner.state.previous.get(id) == Some(version) {
-              inner.state.previous.remove(id);
-            }
+          if self.version_has_outstanding_leases(id, version) {
+            // The generation is still held by a lease. Do not delete store
+            // files under a loaded library; remember the request and let
+            // `reap` complete it once the lease drains.
+            self.mark_removal_pending(id, version);
+            events.push(Event {
+              code: "removal_pending".into(),
+              id: id.clone(),
+              version: Some(version.clone()),
+              message: format!("removal of {id} {version} is pending lease drain"),
+            });
+            history.push(HistoryEntry {
+              operation: "remove_pending".into(),
+              id: id.clone(),
+              version: Some(version.clone()),
+              succeeded: true,
+              error_code: None,
+              signer: None,
+              payload_digest: None,
+            });
+            continue;
           }
+          self.store.remove(&artifact_id, &parsed)?;
+          self.forget_version(id, version);
           events.push(Event {
             code: "removed".into(),
             id: id.clone(),
@@ -1039,6 +1287,171 @@ impl Manager {
     Ok(local)
   }
 
+  /// Complete pending removals whose artifact-host leases have drained.
+  ///
+  /// A retirement recorded by an activation, deactivation, or removal step
+  /// is reaped once its generation reports zero leases.
+  /// Nothing is deleted while any lease remains. Reaping is idempotent and
+  /// reports the `removed` events it completed; it is a no-op when nothing is
+  /// pending.
+  pub fn reap(&self) -> Result<Vec<Event>, ManagerError> {
+    if self
+      .busy
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .is_err()
+    {
+      return Err(ManagerError::Busy);
+    }
+    let _busy = BusyGuard(&self.busy);
+    let _lock = StateLock::acquire(&self.root)?;
+    let state = load_state(&self.root)?;
+    self.inner.lock().expect("manager state lock").state = state.clone();
+    let retired = state.retired.clone();
+    if retired.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut state = state;
+    let mut changed = false;
+    let mut events = Vec::new();
+    let mut history = Vec::new();
+    for (id, entries) in retired {
+      let artifact_id = ArtifactId::new(id.clone()).map_err(abi_error)?;
+      let mut remaining = Vec::new();
+      for entry in entries {
+        let generation = ArtifactGeneration::from_u64(entry.generation);
+        if self.host.leases(&artifact_id, generation).unwrap_or(0) > 0 {
+          remaining.push(entry);
+          continue;
+        }
+        changed = true;
+        if entry.remove {
+          let version = entry
+            .version
+            .parse::<Version>()
+            .map_err(|error| ManagerError::InvalidRequest(error.to_string()))?;
+          match self.store.remove(&artifact_id, &version) {
+            Ok(()) => {}
+            // Already removed by an earlier reaper or an interrupted run.
+            Err(DistributionError::NotInstalled(_)) => {}
+            Err(error) => return Err(error.into()),
+          }
+          events.push(Event {
+            code: "removed".into(),
+            id: id.clone(),
+            version: Some(entry.version.clone()),
+            message: format!("removed {id} {}", entry.version),
+          });
+          history.push(HistoryEntry {
+            operation: "remove".into(),
+            id: id.clone(),
+            version: Some(entry.version.clone()),
+            succeeded: true,
+            error_code: None,
+            signer: None,
+            payload_digest: None,
+          });
+        }
+      }
+      if remaining.is_empty() {
+        state.retired.remove(&id);
+      } else {
+        state.retired.insert(id, remaining);
+      }
+    }
+    if changed || !events.is_empty() {
+      state.revision += 1;
+      state.history.append(&mut history);
+      trim_history(&mut state.history);
+      write_state(&self.root, &state)?;
+      self.inner.lock().expect("manager state lock").state = state;
+      if let Some(sink) = &self.events {
+        for event in &events {
+          let _ = catch_unwind(AssertUnwindSafe(|| sink.emit(event)));
+        }
+      }
+    }
+    Ok(events)
+  }
+
+  fn record_retirement(
+    &self,
+    id: &str,
+    version: &str,
+    generation: ArtifactGeneration,
+    remove: bool,
+  ) {
+    let artifact_id = match ArtifactId::new(id.to_owned()) {
+      Ok(artifact_id) => artifact_id,
+      Err(_) => return,
+    };
+    if self.host.leases(&artifact_id, generation).unwrap_or(0) == 0 {
+      return;
+    }
+    let mut inner = self.inner.lock().expect("manager state lock");
+    let entries = inner.state.retired.entry(id.to_owned()).or_default();
+    if let Some(existing) = entries
+      .iter_mut()
+      .find(|entry| entry.generation == generation.get())
+    {
+      existing.remove |= remove;
+      return;
+    }
+    entries.push(RetiredGeneration {
+      version: version.to_owned(),
+      generation: generation.get(),
+      remove,
+    });
+  }
+
+  fn version_has_outstanding_leases(&self, id: &str, version: &str) -> bool {
+    let artifact_id = match ArtifactId::new(id.to_owned()) {
+      Ok(artifact_id) => artifact_id,
+      Err(_) => return false,
+    };
+    let state = self.state();
+    state.retired.get(id).is_some_and(|entries| {
+      entries.iter().any(|entry| {
+        entry.version == version
+          && self
+            .host
+            .leases(&artifact_id, ArtifactGeneration::from_u64(entry.generation))
+            .unwrap_or(0)
+            > 0
+      })
+    })
+  }
+
+  fn mark_removal_pending(&self, id: &str, version: &str) {
+    let mut inner = self.inner.lock().expect("manager state lock");
+    if let Some(entries) = inner.state.retired.get_mut(id) {
+      for entry in entries.iter_mut().filter(|entry| entry.version == version) {
+        entry.remove = true;
+      }
+    }
+    if inner.state.current.get(id) == Some(&version.to_owned()) {
+      inner.state.current.remove(id);
+    }
+    if inner.state.previous.get(id) == Some(&version.to_owned()) {
+      inner.state.previous.remove(id);
+    }
+  }
+
+  fn forget_version(&self, id: &str, version: &str) {
+    let mut inner = self.inner.lock().expect("manager state lock");
+    if inner.state.current.get(id) == Some(&version.to_owned()) {
+      inner.state.current.remove(id);
+    }
+    if inner.state.previous.get(id) == Some(&version.to_owned()) {
+      inner.state.previous.remove(id);
+    }
+    if let Some(entries) = inner.state.retired.get_mut(id) {
+      entries.retain(|entry| entry.version != version);
+      if entries.is_empty() {
+        inner.state.retired.remove(id);
+      }
+    }
+  }
+
   fn activate(
     &self,
     id: &str,
@@ -1057,6 +1470,11 @@ impl Manager {
         "installed record for {id} {version} is not verified"
       )));
     }
+    record
+      .manifest
+      .abi
+      .validate()
+      .map_err(|error| ManagerError::AbiMismatch(error.to_string()))?;
     let artifact_id = ArtifactId::new(id.to_owned()).map_err(abi_error)?;
     let generation_id = self
       .inner
@@ -1134,15 +1552,28 @@ impl Manager {
       .state
       .current
       .insert(id.to_owned(), version.to_owned());
-    inner
-      .state
-      .previous
-      .insert(id.to_owned(), previous_current.unwrap_or_default());
+    match previous_current {
+      Some(previous) => {
+        inner.state.previous.insert(id.to_owned(), previous);
+      }
+      None => {
+        // No earlier selection: rollback has nothing to return to.
+        inner.state.previous.remove(id);
+      }
+    }
+    if let Some(entries) = inner.state.retired.get_mut(id) {
+      // Reactivating a version that was awaiting removal cancels the
+      // removal: the package is selected again.
+      for entry in entries.iter_mut().filter(|entry| entry.version == version) {
+        entry.remove = false;
+      }
+    }
     drop(inner);
     if let Some(previous) = previous_active {
       let _ = previous.plugin.deactivate();
       let previous_id = ArtifactId::new(id.to_owned()).map_err(abi_error)?;
       let _ = self.host.retire(&previous_id, previous.generation);
+      self.record_retirement(id, &previous.version, previous.generation, false);
     }
     events.push(Event {
       code: "activated".into(),
@@ -1192,6 +1623,7 @@ impl Manager {
       let mut inner = self.inner.lock().expect("manager state lock");
       inner.state.current.remove(id);
     }
+    self.record_retirement(id, &active.version, active.generation, false);
     result?;
     events.push(Event {
       code: "deactivated".into(),
@@ -1265,7 +1697,15 @@ impl Manager {
 
   /// Durable operation history.
   pub fn history(&self) -> Vec<HistoryEntry> {
+    self.refresh_if_idle();
     self.state().history
+  }
+
+  /// The most recent `limit` durable history entries, oldest first.
+  pub fn history_page(&self, limit: usize) -> Vec<HistoryEntry> {
+    let history = self.history();
+    let skip = history.len().saturating_sub(limit);
+    history.into_iter().skip(skip).collect()
   }
 
   fn current_record(&self, id: &str) -> Result<InstalledPackage, ManagerError> {
@@ -1294,7 +1734,7 @@ impl Drop for BusyGuard<'_> {
 }
 
 struct StateLock {
-  path: PathBuf,
+  file: File,
 }
 
 impl StateLock {
@@ -1307,7 +1747,7 @@ impl StateLock {
       .open(&path)
       .map_err(io_error)?;
     match file.try_lock() {
-      Ok(()) => Ok(Self { path }),
+      Ok(()) => Ok(Self { file }),
       Err(std::fs::TryLockError::WouldBlock) => Err(ManagerError::Busy),
       Err(std::fs::TryLockError::Error(error)) => Err(io_error(error)),
     }
@@ -1316,7 +1756,7 @@ impl StateLock {
 
 impl Drop for StateLock {
   fn drop(&mut self) {
-    let _ = File::open(&self.path).and_then(|file| file.unlock());
+    let _ = self.file.unlock();
   }
 }
 
@@ -1339,8 +1779,12 @@ fn artifact_error(error: fibrae_artifacts::ArtifactError) -> ManagerError {
 fn load_state(root: &Path) -> Result<State, ManagerError> {
   let path = root.join("state.json");
   match fs::read(&path) {
-    Ok(bytes) => serde_json::from_slice(&bytes)
-      .map_err(|error| ManagerError::CorruptState(format!("{}: {error}", path.display()))),
+    Ok(bytes) => {
+      let mut state: State = serde_json::from_slice(&bytes)
+        .map_err(|error| ManagerError::CorruptState(format!("{}: {error}", path.display())))?;
+      trim_history(&mut state.history);
+      Ok(state)
+    }
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
     Err(error) => Err(io_error(error)),
   }
@@ -1384,25 +1828,118 @@ fn request_id(request: &Request) -> &str {
 
 fn candidate_manifests(candidates: &[Candidate], installed: &[InstalledPackage]) -> Vec<Manifest> {
   // Installed packages and source candidates can describe the same version.
-  // Resolution sees one manifest per id/version; an installed copy wins so a
-  // reinstall of identical content stays idempotent.
-  let mut manifests: BTreeMap<(String, Version), Manifest> = BTreeMap::new();
+  // Identical duplicates collapse; differing candidates are both kept so
+  // resolution reports the requested ID/version as ambiguous rather than
+  // silently picking one. An installed copy wins when content matches so a
+  // reinstall of identical content stays idempotent; differing source content
+  // is kept so planning can surface an install step.
+  let mut manifests: BTreeMap<(String, Version), Vec<Manifest>> = BTreeMap::new();
   for candidate in candidates {
-    manifests.insert(
-      (
-        candidate.manifest.id.clone(),
-        candidate.manifest.version.clone(),
-      ),
-      candidate.manifest.clone(),
+    let key = (
+      candidate.manifest.id.clone(),
+      candidate.manifest.version.clone(),
     );
+    let group = manifests.entry(key).or_default();
+    if !group.contains(&candidate.manifest) {
+      group.push(candidate.manifest.clone());
+    }
   }
   for record in installed {
-    manifests.insert(
-      (record.manifest.id.clone(), record.manifest.version.clone()),
-      record.manifest.clone(),
-    );
+    let key = (record.manifest.id.clone(), record.manifest.version.clone());
+    match manifests.get_mut(&key) {
+      Some(existing) => {
+        if existing.len() == 1 && existing[0] == record.manifest {
+          // Identical content: the installed copy wins.
+          existing[0] = record.manifest.clone();
+        }
+      }
+      None => {
+        manifests.insert(key, vec![record.manifest.clone()]);
+      }
+    }
   }
-  manifests.into_values().collect()
+  manifests.into_values().flatten().collect()
+}
+
+fn scanned_manifests(candidates: &[Candidate], installed: &[InstalledPackage]) -> Vec<Manifest> {
+  // Keep differing duplicates for the same id/version so resolution reports
+  // them as ambiguous; identical duplicates collapse. Installed records fill
+  // gaps for dependencies that are already installed.
+  let mut groups: BTreeMap<(String, Version), Vec<Manifest>> = BTreeMap::new();
+  for candidate in candidates {
+    let key = (
+      candidate.manifest.id.clone(),
+      candidate.manifest.version.clone(),
+    );
+    let group = groups.entry(key).or_default();
+    if !group.contains(&candidate.manifest) {
+      group.push(candidate.manifest.clone());
+    }
+  }
+  for record in installed {
+    let key = (record.manifest.id.clone(), record.manifest.version.clone());
+    groups
+      .entry(key)
+      .or_insert_with(|| vec![record.manifest.clone()]);
+  }
+  groups.into_values().flatten().collect()
+}
+
+fn dependency_status_for(
+  manifest: &Manifest,
+  manifests: &[Manifest],
+  installed: &[InstalledPackage],
+) -> DependencyStatus {
+  let resolved = resolve(
+    &[Dependency {
+      id: manifest.id.clone(),
+      requirement: format!("={}", manifest.version),
+    }],
+    manifests,
+  );
+  match resolved.and_then(|resolved| check_conflicts(&resolved, installed)) {
+    Ok(()) => DependencyStatus::Satisfied,
+    Err(error) => DependencyStatus::from(error),
+  }
+}
+
+fn check_conflicts(
+  selected: &[Manifest],
+  installed: &[InstalledPackage],
+) -> Result<(), ResolutionError> {
+  for manifest in selected {
+    if manifest.conflicts.contains(&manifest.id) {
+      return Err(ResolutionError::Conflict {
+        left: manifest.id.clone(),
+        right: manifest.id.clone(),
+      });
+    }
+    for other in selected {
+      if other.id == manifest.id {
+        continue;
+      }
+      if manifest.conflicts.contains(&other.id) || other.conflicts.contains(&manifest.id) {
+        return Err(ResolutionError::Conflict {
+          left: manifest.id.clone(),
+          right: other.id.clone(),
+        });
+      }
+    }
+    for record in installed {
+      if record.manifest.id == manifest.id {
+        continue;
+      }
+      if manifest.conflicts.contains(&record.manifest.id)
+        || record.manifest.conflicts.contains(&manifest.id)
+      {
+        return Err(ResolutionError::Conflict {
+          left: manifest.id.clone(),
+          right: record.manifest.id.clone(),
+        });
+      }
+    }
+  }
+  Ok(())
 }
 
 fn installed_manifests(installed: &[InstalledPackage]) -> Vec<Manifest> {
@@ -1417,44 +1954,110 @@ fn select_candidate(
   id: &str,
   version: Option<&str>,
 ) -> Result<(Manifest, Option<PathBuf>), ManagerError> {
-  let matching: Vec<&Candidate> = candidates
+  let matching: Vec<Candidate> = candidates
     .iter()
     .filter(|candidate| {
       candidate.manifest.id == id
         && version.is_none_or(|version| candidate.manifest.version.to_string() == version)
     })
+    .cloned()
     .collect();
-  let Some(candidate) = matching
+  select_matching(&matching, id, version)
+}
+
+fn select_matching(
+  matching: &[Candidate],
+  id: &str,
+  version: Option<&str>,
+) -> Result<(Manifest, Option<PathBuf>), ManagerError> {
+  let Some(highest) = matching
     .iter()
-    .max_by(|left, right| left.manifest.version.cmp(&right.manifest.version))
+    .map(|candidate| candidate.manifest.version.clone())
+    .max()
   else {
     return Err(ManagerError::InvalidRequest(format!(
       "no candidate for `{id}`{}",
       version.map_or_else(String::new, |version| format!(" {version}"))
     )));
   };
-  Ok((candidate.manifest.clone(), candidate.directory.clone()))
+  let mut same_version = matching
+    .iter()
+    .filter(|candidate| candidate.manifest.version == highest);
+  let Some(first) = same_version.next() else {
+    return Err(ManagerError::InvalidRequest(format!(
+      "no candidate for `{id}`{}",
+      version.map_or_else(String::new, |version| format!(" {version}"))
+    )));
+  };
+  for candidate in same_version {
+    if candidate.manifest != first.manifest {
+      return Err(ManagerError::Dependency(ResolutionError::Ambiguous {
+        id: id.to_owned(),
+        version: highest,
+      }));
+    }
+  }
+  Ok((first.manifest.clone(), first.directory.clone()))
 }
 
 fn add_install_package(
   trust: &PackageTrustPolicy,
   candidates: &[Candidate],
+  installed: &[InstalledPackage],
   manifest: &Manifest,
   packages: &mut Vec<PlannedPackage>,
   steps: &mut Vec<Step>,
+  warnings: &mut Vec<String>,
 ) -> Result<(), ManagerError> {
   let Some(candidate) = candidates.iter().find(|candidate| {
     candidate.manifest.id == manifest.id && candidate.manifest.version == manifest.version
   }) else {
-    // Already installed and no source candidate: nothing to install.
-    return Ok(());
+    if installed.iter().any(|record| {
+      record.manifest.id == manifest.id && record.manifest.version == manifest.version
+    }) {
+      // Already installed and no source candidate: nothing to install. Note
+      // that the resolved dependency was satisfied by the installed set.
+      warnings.push(format!(
+        "dependency {} {} is satisfied by the installed package; no source candidate was found",
+        manifest.id, manifest.version
+      ));
+      return Ok(());
+    }
+    return Err(ManagerError::Dependency(ResolutionError::Missing {
+      id: manifest.id.clone(),
+      requirement: format!("={}", manifest.version),
+    }));
   };
   let directory = candidate
     .directory
     .clone()
     .ok_or_else(|| ManagerError::InvalidRequest("candidate has no local directory".into()))?;
   let local = read_local_package(&directory)?;
+  if installed.iter().any(|record| {
+    record.manifest.id == local.manifest.id
+      && record.manifest.version == local.manifest.version
+      && record.manifest == local.manifest
+  }) {
+    // Identical content is already installed; planning a reinstall is a no-op.
+    return Ok(());
+  }
+  if installed.iter().any(|record| {
+    record.manifest.id == local.manifest.id && record.manifest.version == local.manifest.version
+  }) {
+    // The store refuses conflicting reinstall; report it at plan time.
+    return Err(ManagerError::InvalidRequest(format!(
+      "{} {} is already installed with different content",
+      local.manifest.id, local.manifest.version
+    )));
+  }
   let report = verify_local_package(&local, trust)?;
+  // ABI/target compatibility is checked before anything is installed or
+  // loaded. A mismatch is reported at plan time, not at activation.
+  local
+    .manifest
+    .abi
+    .validate()
+    .map_err(|error| ManagerError::AbiMismatch(error.to_string()))?;
   let allowed = report.policy == PolicyDecision::Allowed;
   packages.push(PlannedPackage {
     manifest: local.manifest.clone(),
@@ -1477,6 +2080,13 @@ fn planned_from_installed(record: &InstalledPackage) -> PlannedPackage {
     directory: None,
     report: record.report.clone(),
     allowed: record.report.allowed,
+  }
+}
+
+fn trim_history(history: &mut Vec<HistoryEntry>) {
+  let excess = history.len().saturating_sub(HISTORY_LIMIT);
+  if excess > 0 {
+    history.drain(..excess);
   }
 }
 

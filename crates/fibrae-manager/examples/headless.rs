@@ -73,6 +73,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       host: Arc::clone(&host),
     }),
     config: None,
+    events: None,
   })?;
 
   let plan = manager.plan(Request::Install {
