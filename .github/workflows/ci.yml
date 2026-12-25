@@ -22,13 +22,12 @@ jobs:
           toolchain: 1.98.1
           components: rustfmt
       - run: cargo fmt --all -- --check
-      - name: Reject tabs in authored Rust and examples
+      - name: Reject tabs in authored files
         run: |
-          if grep -rIn --include='*.rs' --include='*.kdl' --include='*.yaml' --include='*.yml' $'\t' crates docs examples README.md CONTEXT.md AGENTS.md; then
+          if grep -rIn --include='*.rs' --include='*.kdl' --include='*.yaml' --include='*.yml' $'\t' crates docs CHANGELOG.md README.md CONTEXT.md AGENTS.md CONTRIBUTING.md; then
             echo "tabs found in authored files" >&2
             exit 1
           fi
-        continue-on-error: false
 
   test:
     runs-on: ubuntu-latest
@@ -43,16 +42,27 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo doc --workspace --no-deps --locked
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95
+      - run: cargo check --workspace --all-targets --locked
+
   version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Check VERSION matches workspace crates
+      - name: Check VERSION, workspace version, and publish policy
         run: |
           version=$(cat VERSION)
           grep -q "version = \"$version\"" Cargo.toml
+          grep -q '^publish = false$' Cargo.toml
           for manifest in crates/*/Cargo.toml; do
             grep -q 'version.workspace = true' "$manifest"
+            grep -q 'publish.workspace = true' "$manifest"
           done
 
   deny:
@@ -62,3 +72,27 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check bans licenses sources advisories
+
+  vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - name: Install cargo-vet
+        run: cargo install cargo-vet --locked
+      - run: cargo vet --locked
+
+  clean-clone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - name: Fetch locked dependencies and verify from a clean tree
+        run: |
+          cargo fetch --locked
+          cargo test --workspace --locked
+

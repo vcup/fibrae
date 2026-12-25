@@ -6,6 +6,7 @@ authors.workspace = true
 repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "Generic, consumer-agnostic plugin kernel"
 
 [lints]

@@ -6,6 +6,7 @@ authors.workspace = true
 repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "Native artifact fixture for fibrae-artifacts lifecycle tests"
 
 [lib]

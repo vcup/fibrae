@@ -12,6 +12,12 @@ management interface is an application that composes this crate.
   adapter that must hold an artifact lease while a plugin is active.
 - Configuration is read and written only through `fibrae-config` stores; no
   format crate is a dependency.
+- `scan_sources` and `inspect` report without loading native code; `plan`
+  carries resolved packages, steps, confirmations, and warnings; `execute`
+  runs only an unchanged plan and emits events and bounded history.
+- Removal is lease-aware: a generation held by another lease is retired and
+  reported as `pending_retirement`; store files are deleted only when
+  `reap` observes zero leases. `reap` is idempotent.
 - There is no built-in network or Git client. Local sources and an injected
   fetcher seam are supported.
 

@@ -19,6 +19,7 @@ authors = ["vcup"]
 repository = "https://github.com/vcup/fibrae"
 license = "MIT"
 rust-version = "1.95"
+publish = false
 
 [workspace.lints.clippy]
 unwrap_used = "warn"

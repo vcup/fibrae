@@ -18,7 +18,7 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
     if path.is_dir() {
       if path
         .file_name()
-        .is_some_and(|name| name == "target" || name == ".git")
+        .is_some_and(|name| name == "target" || name == ".git" || name == "advisory-db")
       {
         continue;
       }
