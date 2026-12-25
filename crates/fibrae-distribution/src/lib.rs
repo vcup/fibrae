@@ -4,11 +4,15 @@
 //! strict `manifest.json`, a detached `manifest.sig`, and one payload file.
 //! The manifest bytes are signed exactly as stored; verification never
 //! reserializes them. Signatures establish provenance and integrity, not
-//! safety or sandboxing.
+//! safety or sandboxing. Package files must be regular files: symlinked
+//! manifests, signatures, and payloads, and payload paths that are not files,
+//! are rejected with a policy denial. Remote sources are reached only through
+//! an injected [`SourceFetcher`]; this crate contains no network client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -48,6 +52,9 @@ pub struct Manifest {
   #[serde(default)]
   pub dependencies: Vec<Dependency>,
   /// Conflicting artifact IDs.
+  ///
+  /// [`resolve`] rejects a selection that includes a manifest declaring a
+  /// conflict with a selected or root artifact ID, including a self-conflict.
   #[serde(default)]
   pub conflicts: Vec<String>,
   /// Payload file name relative to the package directory.
@@ -56,6 +63,10 @@ pub struct Manifest {
   #[serde(default)]
   pub metadata: Metadata,
   /// Optional generic configuration schema.
+  ///
+  /// The schema round-trips through `serde`. `fibrae_config::Schema` does not
+  /// deny unknown fields, so unknown keys inside `config` are ignored while the
+  /// manifest object itself remains strict.
   #[serde(default)]
   pub config: Option<Schema>,
 }
@@ -139,6 +150,7 @@ impl TrustPolicy {
   }
 
   /// A policy that allows unsigned local packages, explicitly opted into.
+  /// It still rejects invalid signatures and signatures from untrusted keys.
   pub fn local_unsigned() -> Self {
     Self {
       trusted_keys: Vec::new(),
@@ -229,9 +241,12 @@ pub struct Candidate {
   pub source: PackageSource,
   /// Parsed manifest.
   pub manifest: Manifest,
-  /// Package directory, for local sources.
+  /// Package directory. Present for local candidates and for candidates
+  /// fetched through [`Sources::fetch`], [`Sources::scan_remote`], or
+  /// [`Sources::fetch_verified`].
   pub directory: Option<PathBuf>,
-  /// Verification report, when verification ran.
+  /// Verification report, when verification ran. Fetched-but-unverified
+  /// candidates carry `None`.
   pub report: Option<VerificationReport>,
 }
 
@@ -242,7 +257,8 @@ pub enum DistributionError {
   InvalidManifest(String),
   /// Signature verification failed.
   Signature(String),
-  /// Policy rejected the package.
+  /// Policy rejected the package, for example an untrusted signature or a
+  /// symlinked package file.
   PolicyDenied(String),
   /// Payload verification failed.
   Payload(String),
@@ -253,6 +269,11 @@ pub enum DistributionError {
   /// The package is not installed.
   NotInstalled(String),
   /// The package is current and cannot be removed.
+  ///
+  /// Reserved for callers that enforce a current-version guard; the manager
+  /// maps this variant to its own reverse-dependency error and never emits it.
+  /// The package store does not track activation or the selected current
+  /// version, and [`PackageStore::remove`] performs no current-version guard.
   CurrentPackage(String),
   /// A filesystem operation failed.
   Io(String),
@@ -303,7 +324,12 @@ impl std::error::Error for DistributionError {}
 
 /// An injected source fetcher for non-local sources.
 pub trait SourceFetcher: Send + Sync {
-  /// Fetch a remote package into a local directory and return it.
+  /// Fetch a remote package into `destination` and return `destination`.
+  ///
+  /// `destination` is a fresh directory created by the caller. The fetcher must
+  /// write `manifest.json`, the payload, and an optional `manifest.sig` directly
+  /// into it and return that same directory. The caller owns the directory after
+  /// a successful fetch; see [`Sources::fetch`] for the lifecycle.
   fn fetch(&self, locator: &str, destination: &Path) -> Result<PathBuf, DistributionError>;
 }
 
@@ -373,6 +399,30 @@ pub fn is_safe_component(name: &str) -> bool {
     && !name.chars().any(char::is_control)
 }
 
+/// Ensure a package file is a regular file rather than a symlink or directory.
+///
+/// Returns `false` when the path does not exist so callers can keep their
+/// existing missing-file behavior.
+fn require_regular_file(path: &Path) -> Result<bool, DistributionError> {
+  match fs::symlink_metadata(path) {
+    Ok(metadata) if metadata.file_type().is_symlink() => {
+      Err(DistributionError::PolicyDenied(format!(
+        "{} is a symbolic link; package files must be regular files",
+        path.display()
+      )))
+    }
+    Ok(metadata) if !metadata.file_type().is_file() => Err(DistributionError::PolicyDenied(
+      format!("{} is not a regular file", path.display()),
+    )),
+    Ok(_) => Ok(true),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+    Err(error) => Err(DistributionError::Io(format!(
+      "{}: {error}",
+      path.display()
+    ))),
+  }
+}
+
 /// A local package directory that has been parsed but not installed.
 #[derive(Clone, Debug)]
 pub struct LocalPackage {
@@ -387,21 +437,23 @@ pub struct LocalPackage {
 }
 
 /// Read a local package directory. No native code is loaded.
+///
+/// The manifest and signature must be regular files; symlinked or non-file
+/// package files are rejected with [`DistributionError::PolicyDenied`].
 pub fn read_local_package(directory: &Path) -> Result<LocalPackage, DistributionError> {
   let manifest_path = directory.join(MANIFEST_FILE);
+  require_regular_file(&manifest_path)?;
   let manifest_bytes = fs::read(&manifest_path)
     .map_err(|error| DistributionError::Io(format!("{}: {error}", manifest_path.display())))?;
   let manifest = parse_manifest(&manifest_bytes)?;
   let signature_path = directory.join(SIGNATURE_FILE);
-  let signature_bytes = match fs::read(&signature_path) {
-    Ok(bytes) => Some(bytes),
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-    Err(error) => {
-      return Err(DistributionError::Io(format!(
-        "{}: {error}",
-        signature_path.display()
-      )));
-    }
+  let signature_bytes = if require_regular_file(&signature_path)? {
+    Some(
+      fs::read(&signature_path)
+        .map_err(|error| DistributionError::Io(format!("{}: {error}", signature_path.display())))?,
+    )
+  } else {
+    None
   };
   Ok(LocalPackage {
     directory: directory.to_path_buf(),
@@ -412,6 +464,10 @@ pub fn read_local_package(directory: &Path) -> Result<LocalPackage, Distribution
 }
 
 /// Verify a local package against a trust policy.
+///
+/// The payload must be a regular file inside the package directory; symlinked
+/// payloads, payload directories, and unsafe payload path components are
+/// rejected with [`DistributionError::PolicyDenied`].
 pub fn verify_local_package(
   package: &LocalPackage,
   policy: &TrustPolicy,
@@ -458,7 +514,14 @@ pub fn verify_local_package(
     reasons.push("package is unsigned and the policy requires a signature".into());
   }
 
+  if !is_safe_component(&manifest.payload.file) {
+    return Err(DistributionError::PolicyDenied(format!(
+      "payload file `{}` is not a single safe path component",
+      manifest.payload.file
+    )));
+  }
   let payload_path = package.directory.join(&manifest.payload.file);
+  require_regular_file(&payload_path)?;
   let payload = fs::read(&payload_path)
     .map_err(|error| DistributionError::Io(format!("{}: {error}", payload_path.display())))?;
   let payload_digest = digest_bytes(&payload);
@@ -638,7 +701,15 @@ impl PackageStore {
     fs::create_dir_all(root.join("packages")).map_err(io_error)?;
     fs::create_dir_all(root.join("tmp")).map_err(io_error)?;
     let store = Self { root };
-    store.recover_staging()?;
+    // Recovery removes staging directories, so it must not run while another
+    // store operation holds the lock: an in-flight install would lose its
+    // staging directory. If the store is busy, skip recovery and let the
+    // caller retry later.
+    match StoreLock::acquire(&store.root) {
+      Ok(_lock) => store.recover_staging()?,
+      Err(DistributionError::Busy) => {}
+      Err(error) => return Err(error),
+    }
     Ok(store)
   }
 
@@ -727,6 +798,12 @@ impl PackageStore {
     }
     let id = ArtifactId::new(package.manifest.id.clone())
       .map_err(|error| DistributionError::InvalidManifest(error.to_string()))?;
+    if !is_safe_component(&package.manifest.payload.file) {
+      return Err(DistributionError::PolicyDenied(format!(
+        "payload file `{}` is not a single safe path component",
+        package.manifest.payload.file
+      )));
+    }
     let _lock = StoreLock::acquire(&self.root)?;
     let final_dir = self
       .root
@@ -745,6 +822,20 @@ impl PackageStore {
         id, package.manifest.version
       )));
     }
+    // Re-check file kinds before writing: a caller can pass a package whose
+    // files changed after verification, and symlinks must never be copied into
+    // the store.
+    let payload_source = package.directory.join(&package.manifest.payload.file);
+    require_regular_file(&payload_source)?;
+    let manifest_source = package.directory.join(MANIFEST_FILE);
+    if !require_regular_file(&manifest_source)? {
+      return Err(DistributionError::Io(format!(
+        "{}: file not found",
+        manifest_source.display()
+      )));
+    }
+    let signature_source = package.directory.join(SIGNATURE_FILE);
+    let has_signature = require_regular_file(&signature_source)?;
     let staging = self.root.join("tmp").join(format!(
       "{}-{}-{}",
       id,
@@ -755,7 +846,6 @@ impl PackageStore {
       fs::remove_dir_all(&staging).map_err(io_error)?;
     }
     fs::create_dir_all(&staging).map_err(io_error)?;
-    let payload_source = package.directory.join(&package.manifest.payload.file);
     let payload_target = staging.join("payload");
     fs::copy(&payload_source, &payload_target).map_err(io_error)?;
     let digest = digest_bytes(&fs::read(&payload_target).map_err(io_error)?);
@@ -765,17 +855,9 @@ impl PackageStore {
         "payload changed between verification and installation".into(),
       ));
     }
-    fs::copy(
-      package.directory.join(MANIFEST_FILE),
-      staging.join(MANIFEST_FILE),
-    )
-    .map_err(io_error)?;
-    if package.directory.join(SIGNATURE_FILE).exists() {
-      fs::copy(
-        package.directory.join(SIGNATURE_FILE),
-        staging.join(SIGNATURE_FILE),
-      )
-      .map_err(io_error)?;
+    fs::copy(&manifest_source, staging.join(MANIFEST_FILE)).map_err(io_error)?;
+    if has_signature {
+      fs::copy(&signature_source, staging.join(SIGNATURE_FILE)).map_err(io_error)?;
     }
     let record = InstalledPackage {
       manifest: package.manifest.clone(),
@@ -863,7 +945,7 @@ fn io_error(error: std::io::Error) -> DistributionError {
 }
 
 struct StoreLock {
-  path: PathBuf,
+  file: File,
 }
 
 impl StoreLock {
@@ -876,7 +958,7 @@ impl StoreLock {
       .open(&path)
       .map_err(io_error)?;
     match file.try_lock() {
-      Ok(()) => Ok(Self { path }),
+      Ok(()) => Ok(Self { file }),
       Err(std::fs::TryLockError::WouldBlock) => Err(DistributionError::Busy),
       Err(std::fs::TryLockError::Error(error)) => Err(io_error(error)),
     }
@@ -885,7 +967,7 @@ impl StoreLock {
 
 impl Drop for StoreLock {
   fn drop(&mut self) {
-    let _ = File::open(&self.path).and_then(|file| file.unlock());
+    let _ = self.file.unlock();
   }
 }
 
@@ -960,11 +1042,144 @@ impl Sources {
     });
     Ok(candidates)
   }
+
+  /// Fetch one remote package through the configured [`SourceFetcher`].
+  ///
+  /// Returns [`DistributionError::UnsupportedSource`] when no fetcher is
+  /// configured. A fresh temporary directory is created for the fetch; the
+  /// fetcher writes the package files into it and returns that same directory.
+  /// The returned candidate carries `directory: Some(...)` and `report: None`;
+  /// the caller owns the directory and should remove it when done (for example
+  /// after [`PackageStore::install`] has copied the package files). On any
+  /// error the temporary directory is removed.
+  ///
+  /// This crate performs no network I/O; the injected fetcher is entirely
+  /// responsible for retrieving the package. Use [`Sources::fetch_verified`]
+  /// when a verification report is wanted immediately.
+  pub fn fetch(&self, locator: &str) -> Result<Candidate, DistributionError> {
+    let Some(fetcher) = &self.fetcher else {
+      return Err(DistributionError::UnsupportedSource(format!(
+        "no source fetcher is configured for remote locator `{locator}`"
+      )));
+    };
+    let destination = fresh_fetch_directory()?;
+    let fetched = match fetcher.fetch(locator, &destination) {
+      Ok(path) => path,
+      Err(error) => {
+        let _ = fs::remove_dir_all(&destination);
+        return Err(error);
+      }
+    };
+    if fetched != destination {
+      let _ = fs::remove_dir_all(&destination);
+      return Err(DistributionError::UnsupportedSource(format!(
+        "source fetcher returned `{}` instead of the supplied destination `{}`",
+        fetched.display(),
+        destination.display()
+      )));
+    }
+    match read_local_package(&destination) {
+      Ok(package) => Ok(Candidate {
+        source: PackageSource::Remote {
+          locator: locator.to_owned(),
+        },
+        manifest: package.manifest,
+        directory: Some(destination),
+        report: None,
+      }),
+      Err(error) => {
+        let _ = fs::remove_dir_all(&destination);
+        Err(error)
+      }
+    }
+  }
+
+  /// Fetch several remote locators and return unverified candidates.
+  ///
+  /// Each candidate owns a fresh directory exactly like [`Sources::fetch`].
+  /// If any fetch fails, directories fetched earlier in this call are removed.
+  pub fn scan_remote(&self, locators: &[String]) -> Result<Vec<Candidate>, DistributionError> {
+    let mut candidates = Vec::with_capacity(locators.len());
+    for locator in locators {
+      match self.fetch(locator) {
+        Ok(candidate) => candidates.push(candidate),
+        Err(error) => {
+          remove_candidate_directories(&candidates);
+          return Err(error);
+        }
+      }
+    }
+    candidates.sort_by(|left, right| {
+      left
+        .manifest
+        .id
+        .cmp(&right.manifest.id)
+        .then_with(|| left.manifest.version.cmp(&right.manifest.version))
+        .then_with(|| format!("{:?}", left.source).cmp(&format!("{:?}", right.source)))
+    });
+    Ok(candidates)
+  }
+
+  /// Fetch and verify one remote package through the configured fetcher.
+  ///
+  /// The returned candidate carries the verification report. A report with a
+  /// denied policy is returned as data (not an error) and the fetched directory
+  /// is retained for the caller to inspect or remove. Errors from the fetcher,
+  /// reading, or verification remove the fetched directory.
+  pub fn fetch_verified(
+    &self,
+    locator: &str,
+    policy: &TrustPolicy,
+  ) -> Result<Candidate, DistributionError> {
+    let mut candidate = self.fetch(locator)?;
+    let Some(directory) = candidate.directory.clone() else {
+      return Err(DistributionError::Io(
+        "fetched candidate has no package directory".into(),
+      ));
+    };
+    match read_local_package(&directory).and_then(|package| verify_local_package(&package, policy))
+    {
+      Ok(report) => {
+        candidate.report = Some(report);
+        Ok(candidate)
+      }
+      Err(error) => {
+        let _ = fs::remove_dir_all(&directory);
+        Err(error)
+      }
+    }
+  }
 }
 
 impl Default for Sources {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+static FETCH_DIRECTORY_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn fresh_fetch_directory() -> Result<PathBuf, DistributionError> {
+  let base = std::env::temp_dir();
+  for _ in 0..64 {
+    let sequence = FETCH_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let directory = base.join(format!("fibrae-fetch-{}-{sequence}", std::process::id()));
+    match fs::create_dir(&directory) {
+      Ok(()) => return Ok(directory),
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(error) => return Err(io_error(error)),
+    }
+  }
+  Err(DistributionError::Io(
+    "could not allocate a temporary fetch directory".into(),
+  ))
+}
+
+fn remove_candidate_directories(candidates: &[Candidate]) {
+  for candidate in candidates {
+    if let Some(directory) = &candidate.directory {
+      let _ = fs::remove_dir_all(directory);
+    }
   }
 }
 
@@ -1020,9 +1235,9 @@ pub fn resolve(
   roots: &[Dependency],
   candidates: &[Manifest],
 ) -> Result<Vec<Manifest>, ResolutionError> {
+  let root_ids: BTreeSet<String> = roots.iter().map(|root| root.id.clone()).collect();
   let mut selected: BTreeMap<String, Manifest> = BTreeMap::new();
   let mut pending: Vec<Dependency> = roots.to_vec();
-  let mut visiting: Vec<String> = Vec::new();
   while let Some(dependency) = pending.pop() {
     let requirement =
       VersionReq::parse(&dependency.requirement).map_err(|_| ResolutionError::Missing {
@@ -1037,11 +1252,6 @@ pub fn resolve(
         });
       }
       continue;
-    }
-    if visiting.contains(&dependency.id) {
-      return Err(ResolutionError::Cycle {
-        path: visiting.clone(),
-      });
     }
     let matching: Vec<&Manifest> = candidates
       .iter()
@@ -1066,14 +1276,39 @@ pub fn resolve(
         version: chosen.version.clone(),
       });
     }
-    visiting.push(dependency.id.clone());
+    // A manifest must not conflict with itself, with a root artifact, with an
+    // already selected artifact, or be named by an already selected manifest's
+    // conflict list. Conflicts with artifacts that are not part of the
+    // selection are allowed.
+    if chosen.conflicts.contains(&chosen.id) {
+      return Err(ResolutionError::Conflict {
+        left: chosen.id.clone(),
+        right: chosen.id.clone(),
+      });
+    }
+    for conflict in &chosen.conflicts {
+      if root_ids.contains(conflict) || selected.contains_key(conflict) {
+        return Err(ResolutionError::Conflict {
+          left: chosen.id.clone(),
+          right: conflict.clone(),
+        });
+      }
+    }
+    for existing in selected.values() {
+      if existing.conflicts.contains(&chosen.id) {
+        return Err(ResolutionError::Conflict {
+          left: existing.id.clone(),
+          right: chosen.id.clone(),
+        });
+      }
+    }
     for dependency in &chosen.dependencies {
       pending.push(dependency.clone());
     }
     selected.insert(dependency.id.clone(), (*chosen).clone());
-    visiting.pop();
   }
-  // Topological order: dependencies first.
+  // Topological order: dependencies first. Any cycle left after selection is
+  // reported here.
   let mut ordered = Vec::new();
   let mut remaining: BTreeMap<String, Manifest> = selected;
   while !remaining.is_empty() {
