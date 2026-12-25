@@ -1,5 +1,7 @@
 //! Repository style checks: authored files use two-space indentation, not tabs.
 
+#![expect(clippy::expect_used, reason = "the test reads repository files")]
+
 use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
