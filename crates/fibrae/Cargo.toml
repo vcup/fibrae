@@ -1,0 +1,17 @@
+[package]
+name = "around-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Generic, consumer-agnostic plugin runtime for around"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = { workspace = true }
