@@ -76,11 +76,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     events: None,
   })?;
 
+  let scanned = manager.scan_sources()?;
+  for package in &scanned {
+    println!(
+      "scan: {} {} from {:?} (allowed: {}, abi: {}, dependencies: {:?})",
+      package.id,
+      package.version,
+      package.source,
+      package.allowed,
+      package.abi_ok,
+      package.dependency_status
+    );
+  }
   let plan = manager.plan(Request::Install {
     id: "demo".into(),
     version: None,
   })?;
-  println!("plan {} ({} step(s))", plan.id, plan.steps.len());
+  println!(
+    "plan {} ({} step(s), warnings: {:?})",
+    plan.id,
+    plan.steps.len(),
+    plan.warnings
+  );
   println!("requires confirmations: {:?}", plan.confirmations);
   manager.execute(&plan, Some(&Approval::grant(&plan)))?;
 
