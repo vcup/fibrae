@@ -1,13 +1,15 @@
-//! Lossless YAML 1.2 configuration documents and file stores.
+//! Lossless YAML 1.2 configuration documents, streams, and file stores.
 //!
 //! The adapter uses `oneyaml` for one parser behind typed reads and
 //! format-preserving edits. Unedited documents render byte-identically.
 //! Generic edits cover mapping keys, sequence indices, and scalar values;
-//! comments, blank lines, anchors, tags, and layout of untouched nodes stay
-//! in place. Format-only constructs (tagged values, non-string keys, merge
-//! keys, aliases) are preserved and can be read through the native API but
-//! report `Unsupported` in the generic projection rather than being
-//! flattened.
+//! comments, blank lines, anchors, and layout of untouched nodes stay in
+//! place. The generic projection is the portable structural subset: aliases
+//! and anchored nodes remain readable, while explicit tags, merge keys
+//! (`<<`), and non-string mapping keys are preserved for the native API and
+//! report `Unsupported` rather than being flattened. Multi-document inputs
+//! are read and edited through [`YamlStream`]; [`YamlConfigDocument`] accepts
+//! one document.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -16,7 +18,10 @@ use fibrae_config::{
   ConfigBinding, ConfigDocument, ConfigEdit, ConfigError, ConfigPath, ConfigStore, Mapping, Origin,
   PathSegment, Span, Value,
 };
-use oneyaml::{Document, EditError, NodeKind, NodeRef, Value as YamlValue};
+use oneyaml::{
+  Document, DocumentMut, EditError, NodeKind, NodeMut, NodeRef, Path as YamlPath, ScalarStyle,
+  Stream, Value as YamlValue,
+};
 
 /// A parsed YAML document with format-preserving generic edits.
 #[derive(Clone, Debug)]
@@ -24,6 +29,9 @@ pub struct YamlConfigDocument {
   document: Document,
   source: Option<String>,
 }
+
+/// A readable alias for [`YamlConfigDocument`].
+pub type YamlDocument = YamlConfigDocument;
 
 impl YamlConfigDocument {
   /// Parse one YAML document.
@@ -45,58 +53,55 @@ impl YamlConfigDocument {
   pub fn render(&self) -> String {
     self.document.to_string()
   }
+}
 
-  fn node_at(&self, path: &ConfigPath) -> Result<NodeRef<'_>, ConfigError> {
-    let mut node = self
-      .document
-      .root()
-      .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
-    for segment in path.segments() {
-      node = match segment {
-        PathSegment::Key(key) => node
-          .get(key.as_str())
-          .ok_or_else(|| ConfigError::NotFound(path.clone()))?,
-        PathSegment::Index(index) => node
-          .get_index(*index)
-          .ok_or_else(|| ConfigError::NotFound(path.clone()))?,
-      };
-    }
-    Ok(node)
-  }
+fn node_at<'a>(document: &'a Document, path: &ConfigPath) -> Result<NodeRef<'a>, ConfigError> {
+  // A oneyaml `Path` carries segments as text, so keys containing dots or
+  // brackets never pass through a string path syntax.
+  document
+    .get_path(to_yaml_path(path))
+    .ok_or_else(|| ConfigError::NotFound(path.clone()))
+}
+
+fn read_document(document: &Document, path: &ConfigPath) -> Result<Value, ConfigError> {
+  to_generic(node_at(document, path)?, path)
+}
+
+fn origin_document(
+  document: &Document,
+  source: &Option<String>,
+  path: &ConfigPath,
+) -> Option<Origin> {
+  let node = node_at(document, path).ok()?;
+  let span = node.span();
+  Some(Origin {
+    source: source.clone(),
+    span: Some(Span {
+      start: span.start,
+      end: span.end,
+    }),
+  })
 }
 
 fn to_generic(node: NodeRef<'_>, path: &ConfigPath) -> Result<Value, ConfigError> {
   if node.kind() == NodeKind::Alias {
-    return to_generic(
-      node
-        .alias_target()
-        .ok_or_else(|| ConfigError::Unsupported(format!("alias at `{path}` has no target")))?,
-      path,
-    );
+    let target = node
+      .alias_target()
+      .ok_or_else(|| ConfigError::Unsupported(format!("alias at `{path}` has no target")))?;
+    return to_generic(target, path);
   }
-  if node.anchor().is_some()
-    || node
-      .tag()
-      .map_err(|error| ConfigError::Parse(error.to_string()))?
-      .is_some()
+  if let Some(tag) = node
+    .tag()
+    .map_err(|error| ConfigError::Parse(error.to_string()))?
   {
-    // Anchored/tagged nodes still read by value, but a generic edit would
-    // need to understand the format property. Reading is safe.
-  }
-  if node.is_null() {
-    return Ok(Value::Null);
-  }
-  if let Some(flag) = node.as_bool() {
-    return Ok(Value::Bool(flag));
-  }
-  if let Some(number) = node.as_i64() {
-    return Ok(Value::Integer(number));
-  }
-  if let Some(number) = node.as_f64() {
-    return Ok(Value::Float(number));
-  }
-  if let Some(text) = node.as_str() {
-    return Ok(Value::String(text.into_owned()));
+    // A tagged node has no generic representation: its tag may change the
+    // meaning of the value, so the projection reports it instead of
+    // flattening it. The native API still exposes the tag. The non-specific
+    // `!` tag is reported the same way: it says the node's shape is not the
+    // resolved one.
+    return Err(ConfigError::Unsupported(format!(
+      "node at `{path}` has explicit tag `{tag}`"
+    )));
   }
   if let Some(sequence) = node.as_sequence() {
     let mut values = Vec::new();
@@ -108,16 +113,7 @@ fn to_generic(node: NodeRef<'_>, path: &ConfigPath) -> Result<Value, ConfigError
   if let Some(mapping) = node.as_mapping() {
     let mut result = Mapping::new();
     for (key, value) in mapping.iter() {
-      let Some(key_node) = key.as_scalar() else {
-        return Err(ConfigError::Unsupported(format!(
-          "mapping at `{path}` has a non-scalar key"
-        )));
-      };
-      let Ok(YamlValue::String(key_text)) = key_node.resolved() else {
-        return Err(ConfigError::Unsupported(format!(
-          "mapping at `{path}` has a non-string key"
-        )));
-      };
+      let key_text = mapping_key(key, path)?;
       result.insert(
         key_text.clone(),
         to_generic(value, &path.clone().then_key(&key_text))?,
@@ -125,14 +121,49 @@ fn to_generic(node: NodeRef<'_>, path: &ConfigPath) -> Result<Value, ConfigError
     }
     return Ok(Value::Mapping(result));
   }
-  if let Some(scalar) = node.as_scalar()
-    && let Ok(resolved) = scalar.resolved()
-  {
+  if let Some(scalar) = node.as_scalar() {
+    let resolved = scalar
+      .resolved()
+      .map_err(|error| ConfigError::Parse(error.to_string()))?;
     return yaml_value_to_generic(resolved, path);
   }
   Err(ConfigError::Unsupported(format!(
     "YAML node at `{path}` cannot be projected generically"
   )))
+}
+
+fn mapping_key(key: NodeRef<'_>, path: &ConfigPath) -> Result<String, ConfigError> {
+  // Follow an alias key to its anchored node so its tag and style are read
+  // from the node that defines the key.
+  let key = key.resolved();
+  if let Some(tag) = key
+    .tag()
+    .map_err(|error| ConfigError::Parse(error.to_string()))?
+  {
+    return Err(ConfigError::Unsupported(format!(
+      "mapping at `{path}` has a key with explicit tag `{tag}`"
+    )));
+  }
+  let Some(scalar) = key.as_scalar() else {
+    return Err(ConfigError::Unsupported(format!(
+      "mapping at `{path}` has a non-scalar key"
+    )));
+  };
+  if scalar.style() == ScalarStyle::Plain && scalar.value() == "<<" {
+    // A plain `<<` key is a YAML 1.1 merge key; merging would flatten it.
+    return Err(ConfigError::Unsupported(format!(
+      "mapping at `{path}` uses a merge key (`<<`)"
+    )));
+  }
+  match scalar
+    .resolved()
+    .map_err(|error| ConfigError::Parse(error.to_string()))?
+  {
+    YamlValue::String(text) => Ok(text),
+    _ => Err(ConfigError::Unsupported(format!(
+      "mapping at `{path}` has a non-string key"
+    ))),
+  }
 }
 
 fn yaml_value_to_generic(value: YamlValue, path: &ConfigPath) -> Result<Value, ConfigError> {
@@ -206,6 +237,14 @@ fn to_yaml(value: &Value) -> Result<YamlValue, ConfigError> {
     Value::Mapping(mapping) => {
       let mut result = oneyaml::Mapping::new();
       for (key, value) in mapping.iter() {
+        if key == "<<" {
+          // A plain `<<` key would be read as a YAML 1.1 merge key and the
+          // generic projection refuses merge keys. Writing one would create
+          // a document this adapter cannot read back generically.
+          return Err(ConfigError::Unsupported(
+            "cannot write a mapping key `<<`; the generic projection rejects merge keys".into(),
+          ));
+        }
         result.insert(YamlValue::from(key.to_owned()), to_yaml(value)?);
       }
       YamlValue::Mapping(result)
@@ -213,70 +252,264 @@ fn to_yaml(value: &Value) -> Result<YamlValue, ConfigError> {
   })
 }
 
-fn path_string(path: &ConfigPath) -> Result<String, ConfigError> {
-  let mut out = String::new();
+fn to_yaml_path(path: &ConfigPath) -> YamlPath {
+  let mut out = YamlPath::new();
   for segment in path.segments() {
     match segment {
-      PathSegment::Key(key) => {
-        if !out.is_empty() {
-          out.push('.');
-        }
-        out.push_str(key);
-      }
-      PathSegment::Index(index) => {
-        out.push('[');
-        out.push_str(&index.to_string());
-        out.push(']');
-      }
+      PathSegment::Key(key) => out.push_key(key.clone()),
+      PathSegment::Index(index) => out.push_index(*index),
     }
   }
-  Ok(out)
+  out
 }
 
-fn edit_error(error: EditError) -> ConfigError {
-  match error {
-    EditError::NotFound { .. } => ConfigError::NotFound(ConfigPath::empty()),
-    EditError::NotAMapping { .. } | EditError::NotASequence { .. } => {
-      ConfigError::InvalidEdit(error.to_string())
+/// Whether the key at `path` is a YAML 1.1 merge key (`<<`) written as a
+/// plain scalar. `Some(false)` is a quoted `'<<'` string key, which is an
+/// ordinary key; `None` when no such key exists or the path is not a key.
+fn merge_key_at<D: EditableDocument>(
+  document: &D,
+  path: &ConfigPath,
+) -> Result<Option<bool>, ConfigError> {
+  let Some(PathSegment::Key(key)) = path.last() else {
+    return Ok(None);
+  };
+  if key != "<<" {
+    return Ok(None);
+  }
+  let Some(node) = document.lookup(&to_yaml_path(path)) else {
+    return Ok(None);
+  };
+  let parent_path = path.parent().unwrap_or_default();
+  let Some(parent) = document.lookup(&to_yaml_path(&parent_path)) else {
+    return Ok(None);
+  };
+  let Some(mapping) = parent.as_mapping() else {
+    return Ok(None);
+  };
+  for (entry_key, value) in mapping.iter() {
+    if value.id() != node.id() {
+      continue;
     }
-    EditError::IndexOutOfBounds { .. } => ConfigError::InvalidEdit(error.to_string()),
+    if let Some(scalar) = entry_key.as_scalar()
+      && scalar.value() == "<<"
+    {
+      return Ok(Some(scalar.style() == ScalarStyle::Plain));
+    }
+  }
+  Ok(None)
+}
+
+fn reject_merge_key_write<D: EditableDocument>(
+  document: &D,
+  path: &ConfigPath,
+  exists_is_error: bool,
+) -> Result<(), ConfigError> {
+  if !matches!(path.last(), Some(PathSegment::Key(key)) if key == "<<") {
+    return Ok(());
+  }
+  match merge_key_at(document, path)? {
+    Some(true) => Err(ConfigError::Unsupported(format!(
+      "path `{path}` names a merge key (`<<`); the generic projection rejects merge keys"
+    ))),
+    Some(false) if exists_is_error => {
+      Err(ConfigError::InvalidEdit("key `<<` already exists".into()))
+    }
+    Some(false) => Ok(()),
+    None => Err(ConfigError::Unsupported(format!(
+      "writing a plain `<<` key at `{path}` would create a merge key; the generic projection rejects merge keys"
+    ))),
+  }
+}
+
+fn edit_error(error: EditError, path: &ConfigPath) -> ConfigError {
+  match error {
+    EditError::NotFound { .. } => ConfigError::NotFound(path.clone()),
+    EditError::Unsupported { .. } => ConfigError::Unsupported(error.to_string()),
     _ => ConfigError::InvalidEdit(error.to_string()),
+  }
+}
+
+/// The document surface shared by [`YamlConfigDocument`] and an in-place
+/// [`oneyaml::DocumentMut`], so the edit logic is written once.
+trait EditableDocument {
+  fn lookup(&self, path: &YamlPath) -> Option<NodeRef<'_>>;
+  fn lookup_mut(&mut self, path: &YamlPath) -> Result<NodeMut<'_>, EditError>;
+  fn write_path(&mut self, path: &YamlPath, value: YamlValue) -> Result<(), EditError>;
+  fn write_root(&mut self, value: YamlValue) -> Result<(), EditError>;
+  fn remove_path_at(&mut self, path: &YamlPath) -> Result<(), EditError>;
+}
+
+impl EditableDocument for Document {
+  fn lookup(&self, path: &YamlPath) -> Option<NodeRef<'_>> {
+    Document::get_path(self, path)
+  }
+
+  fn lookup_mut(&mut self, path: &YamlPath) -> Result<NodeMut<'_>, EditError> {
+    Document::get_path_mut(self, path)
+  }
+
+  fn write_path(&mut self, path: &YamlPath, value: YamlValue) -> Result<(), EditError> {
+    Document::set_path(self, path, value).map(|_| ())
+  }
+
+  fn write_root(&mut self, value: YamlValue) -> Result<(), EditError> {
+    Document::set_root(self, value).map(|_| ())
+  }
+
+  fn remove_path_at(&mut self, path: &YamlPath) -> Result<(), EditError> {
+    Document::remove_path(self, path).map(|_| ())
+  }
+}
+
+impl EditableDocument for DocumentMut<'_> {
+  fn lookup(&self, path: &YamlPath) -> Option<NodeRef<'_>> {
+    Document::get_path(self, path)
+  }
+
+  fn lookup_mut(&mut self, path: &YamlPath) -> Result<NodeMut<'_>, EditError> {
+    DocumentMut::get_path_mut(self, path)
+  }
+
+  fn write_path(&mut self, path: &YamlPath, value: YamlValue) -> Result<(), EditError> {
+    DocumentMut::set_path(self, path, value).map(|_| ())
+  }
+
+  fn write_root(&mut self, value: YamlValue) -> Result<(), EditError> {
+    DocumentMut::set_root(self, value).map(|_| ())
+  }
+
+  fn remove_path_at(&mut self, path: &YamlPath) -> Result<(), EditError> {
+    DocumentMut::remove_path(self, path).map(|_| ())
+  }
+}
+
+fn apply_document<D: EditableDocument>(
+  document: &mut D,
+  edits: &[ConfigEdit],
+) -> Result<(), ConfigError> {
+  for edit in edits {
+    apply_edit(document, edit)?;
+  }
+  Ok(())
+}
+
+fn apply_edit<D: EditableDocument>(document: &mut D, edit: &ConfigEdit) -> Result<(), ConfigError> {
+  match edit {
+    ConfigEdit::Set { path, value } => {
+      let yaml_value = to_yaml(value)?;
+      reject_merge_key_write(document, path, false)?;
+      if path.is_empty() {
+        return document
+          .write_root(yaml_value)
+          .map_err(|error| edit_error(error, path));
+      }
+      let target = to_yaml_path(path);
+      if let Some(PathSegment::Index(index)) = path.last() {
+        // `Set` replaces an existing sequence element; `Append` appends.
+        let parent_path = path.parent().unwrap_or_default();
+        let parent = document
+          .lookup(&to_yaml_path(&parent_path))
+          .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
+        let Some(sequence) = parent.as_sequence() else {
+          return Err(ConfigError::InvalidEdit(format!(
+            "path `{path}` does not identify a sequence element"
+          )));
+        };
+        if *index >= sequence.len() {
+          return Err(ConfigError::InvalidEdit(format!(
+            "sequence index {index} is out of bounds"
+          )));
+        }
+      }
+      document
+        .write_path(&target, yaml_value)
+        .map_err(|error| edit_error(error, path))
+    }
+    ConfigEdit::Insert { path, value } => {
+      if path.is_empty() {
+        return Err(ConfigError::InvalidEdit(
+          "cannot insert at the root path".into(),
+        ));
+      }
+      let parent = path
+        .parent()
+        .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
+      let yaml_value = to_yaml(value)?;
+      let target = to_yaml_path(path);
+      match path.last() {
+        Some(PathSegment::Key(key)) => {
+          reject_merge_key_write(document, path, true)?;
+          if document.lookup(&target).is_some() {
+            return Err(ConfigError::InvalidEdit(format!(
+              "key `{key}` already exists"
+            )));
+          }
+          if parent.is_empty() {
+            document
+              .write_path(&target, yaml_value)
+              .map_err(|error| edit_error(error, path))
+          } else {
+            let mut node = document
+              .lookup_mut(&to_yaml_path(&parent))
+              .map_err(|error| edit_error(error, path))?;
+            node
+              .insert(key.as_str(), yaml_value)
+              .map(|_| ())
+              .map_err(|error| edit_error(error, path))
+          }
+        }
+        Some(PathSegment::Index(index)) => {
+          let mut node = document
+            .lookup_mut(&to_yaml_path(&parent))
+            .map_err(|error| edit_error(error, path))?;
+          node
+            .insert_at(*index, yaml_value)
+            .map(|_| ())
+            .map_err(|error| edit_error(error, path))
+        }
+        None => Err(ConfigError::InvalidEdit("path has no final segment".into())),
+      }
+    }
+    ConfigEdit::Remove { path } => {
+      if path.is_empty() {
+        return Err(ConfigError::InvalidEdit(
+          "cannot remove the root path".into(),
+        ));
+      }
+      if merge_key_at(document, path)? == Some(true) {
+        return Err(ConfigError::Unsupported(format!(
+          "path `{path}` names a merge key (`<<`); the generic projection rejects merge keys"
+        )));
+      }
+      document
+        .remove_path_at(&to_yaml_path(path))
+        .map_err(|error| edit_error(error, path))
+    }
+    ConfigEdit::Append { path, value } => {
+      let yaml_value = to_yaml(value)?;
+      let mut node = document
+        .lookup_mut(&to_yaml_path(path))
+        .map_err(|error| edit_error(error, path))?;
+      node
+        .push(yaml_value)
+        .map(|_| ())
+        .map_err(|error| edit_error(error, path))
+    }
   }
 }
 
 impl ConfigDocument for YamlConfigDocument {
   fn read(&self, path: &ConfigPath) -> Result<Value, ConfigError> {
-    if path.is_empty() {
-      let root = self
-        .document
-        .root()
-        .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
-      return to_generic(root, path);
-    }
-    to_generic(self.node_at(path)?, path)
+    read_document(&self.document, path)
   }
 
   fn origin(&self, path: &ConfigPath) -> Option<Origin> {
-    let node = if path.is_empty() {
-      self.document.root()?
-    } else {
-      self.node_at(path).ok()?
-    };
-    let span = node.span();
-    Some(Origin {
-      source: self.source.clone(),
-      span: Some(Span {
-        start: span.start,
-        end: span.end,
-      }),
-    })
+    origin_document(&self.document, &self.source, path)
   }
 
   fn apply(&mut self, edits: &[ConfigEdit]) -> Result<(), ConfigError> {
     let mut next = self.clone();
-    for edit in edits {
-      next.apply_one(edit)?;
-    }
+    apply_document(&mut next.document, edits)?;
     *self = next;
     Ok(())
   }
@@ -286,83 +519,76 @@ impl ConfigDocument for YamlConfigDocument {
   }
 }
 
-impl YamlConfigDocument {
-  fn apply_one(&mut self, edit: &ConfigEdit) -> Result<(), ConfigError> {
-    match edit {
-      ConfigEdit::Set { path, value } => {
-        if path.is_empty() {
-          return self
-            .document
-            .set_root(to_yaml(value)?)
-            .map(|_| ())
-            .map_err(edit_error);
-        }
-        let path = path_string(path)?;
-        self
-          .document
-          .set_path(path, to_yaml(value)?)
-          .map(|_| ())
-          .map_err(edit_error)
-      }
-      ConfigEdit::Insert { path, value } => {
-        if path.is_empty() {
-          return Err(ConfigError::InvalidEdit(
-            "cannot insert at the root path".into(),
-          ));
-        }
-        let parent_path = path
-          .parent()
-          .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
-        let parent = path_string(&parent_path)?;
-        let Some(PathSegment::Key(key)) = path.last() else {
-          return Err(ConfigError::Unsupported(
-            "generic YAML inserts address mapping keys; use Append for sequences".into(),
-          ));
-        };
-        if parent.is_empty() {
-          if self.document.get(key.as_str()).is_some() {
-            return Err(ConfigError::InvalidEdit(format!(
-              "key `{key}` already exists"
-            )));
-          }
-          self
-            .document
-            .set_path(key.as_str(), to_yaml(value)?)
-            .map(|_| ())
-            .map_err(edit_error)
-        } else {
-          let mut node = self
-            .document
-            .get_path_mut(parent.as_str())
-            .map_err(edit_error)?;
-          node
-            .insert(key.as_str(), to_yaml(value)?)
-            .map(|_| ())
-            .map_err(edit_error)
-        }
-      }
-      ConfigEdit::Remove { path } => {
-        if path.is_empty() {
-          return Err(ConfigError::InvalidEdit(
-            "cannot remove the root path".into(),
-          ));
-        }
-        let path = path_string(path)?;
-        self
-          .document
-          .remove_path(path.as_str())
-          .map(|_| ())
-          .map_err(edit_error)
-      }
-      ConfigEdit::Append { path, value } => {
-        let path = path_string(path)?;
-        let mut node = self
-          .document
-          .get_path_mut(path.as_str())
-          .map_err(edit_error)?;
-        node.push(to_yaml(value)?).map(|_| ()).map_err(edit_error)
-      }
+/// A multi-document YAML stream with format-preserving generic edits.
+#[derive(Clone, Debug)]
+pub struct YamlStream {
+  stream: Stream,
+  source: Option<String>,
+}
+
+impl YamlStream {
+  /// Parse every document of a YAML stream.
+  pub fn parse(source: &str) -> Result<Self, ConfigError> {
+    let stream = Stream::parse(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    Ok(Self {
+      stream,
+      source: None,
+    })
+  }
+
+  /// The underlying oneyaml stream.
+  pub fn stream(&self) -> &Stream {
+    &self.stream
+  }
+
+  /// Render the stream exactly as oneyaml emits it.
+  pub fn render(&self) -> String {
+    self.stream.to_string()
+  }
+
+  /// Number of documents.
+  pub fn len(&self) -> usize {
+    self.stream.len()
+  }
+
+  /// Whether the stream has no documents.
+  pub fn is_empty(&self) -> bool {
+    self.stream.is_empty()
+  }
+
+  /// A snapshot of document `index`, or `None` when it does not exist.
+  pub fn document(&self, index: usize) -> Option<Document> {
+    self.stream.document(index)
+  }
+
+  /// Read a generic value at `path` in document `index`.
+  pub fn read(&self, index: usize, path: &ConfigPath) -> Result<Value, ConfigError> {
+    let document = self
+      .document(index)
+      .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
+    read_document(&document, path)
+  }
+
+  /// Source origin for `path` in document `index`. Spans are byte offsets
+  /// into the whole stream.
+  pub fn origin(&self, index: usize, path: &ConfigPath) -> Option<Origin> {
+    let document = self.document(index)?;
+    origin_document(&document, &self.source, path)
+  }
+
+  /// Apply generic edits to document `index` transactionally. On error the
+  /// whole stream is unchanged.
+  pub fn apply(&mut self, index: usize, edits: &[ConfigEdit]) -> Result<(), ConfigError> {
+    let mut next = self.clone();
+    let len = next.stream.len();
+    {
+      let mut document = next.stream.document_mut(index).ok_or_else(|| {
+        ConfigError::InvalidEdit(format!("stream has no document {index} (it has {len})"))
+      })?;
+      apply_document(&mut document, edits)?;
     }
+    *self = next;
+    Ok(())
   }
 }
 
@@ -400,8 +626,7 @@ impl ConfigStore for YamlConfigStore {
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
       Err(error) => return Err(ConfigError::Io(error.to_string())),
     };
-    let mut document =
-      YamlConfigDocument::parse(&source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    let mut document = YamlConfigDocument::parse(&source)?;
     document.source = Some(path.display().to_string());
     Ok(Box::new(document))
   }
@@ -418,6 +643,61 @@ impl ConfigStore for YamlConfigStore {
     std::fs::create_dir_all(&self.root).map_err(|error| ConfigError::Io(error.to_string()))?;
     let path = self.path(binding);
     write_atomic(&path, document.render().as_bytes())
+  }
+}
+
+/// A file-backed store for multi-document YAML streams with atomic writes.
+#[derive(Debug)]
+pub struct YamlStreamStore {
+  root: PathBuf,
+  lock: Mutex<()>,
+}
+
+impl YamlStreamStore {
+  /// Create a store rooted at a directory.
+  pub fn new(root: impl Into<PathBuf>) -> Self {
+    Self {
+      root: root.into(),
+      lock: Mutex::new(()),
+    }
+  }
+
+  /// Path for an owner's stream.
+  pub fn path(&self, binding: &ConfigBinding) -> PathBuf {
+    self.root.join(format!("{}.yaml", binding.owner))
+  }
+
+  /// Open a stream bound to an owner. A missing file opens as an empty
+  /// stream; saving creates it.
+  pub fn open_stream(&self, binding: &ConfigBinding) -> Result<YamlStream, ConfigError> {
+    let _guard = self
+      .lock
+      .lock()
+      .map_err(|_| ConfigError::Io("store lock poisoned".into()))?;
+    let path = self.path(binding);
+    let source = match std::fs::read_to_string(&path) {
+      Ok(source) => source,
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+      Err(error) => return Err(ConfigError::Io(error.to_string())),
+    };
+    let mut stream = YamlStream::parse(&source)?;
+    stream.source = Some(path.display().to_string());
+    Ok(stream)
+  }
+
+  /// Atomically save a stream bound to an owner.
+  pub fn save_stream(
+    &self,
+    binding: &ConfigBinding,
+    stream: &YamlStream,
+  ) -> Result<(), ConfigError> {
+    let _guard = self
+      .lock
+      .lock()
+      .map_err(|_| ConfigError::Io("store lock poisoned".into()))?;
+    std::fs::create_dir_all(&self.root).map_err(|error| ConfigError::Io(error.to_string()))?;
+    let path = self.path(binding);
+    write_atomic(&path, stream.render().as_bytes())
   }
 }
 
