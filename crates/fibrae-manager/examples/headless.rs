@@ -150,7 +150,9 @@ fn write_package(
 }
 
 fn fixture_path() -> PathBuf {
-  let mut target_dir = std::env::current_exe().expect("current exe");
+  let Ok(mut target_dir) = std::env::current_exe() else {
+    panic!("current executable is available");
+  };
   assert!(target_dir.pop(), "examples dir");
   if target_dir
     .file_name()

@@ -125,10 +125,10 @@ fn to_generic(node: NodeRef<'_>, path: &ConfigPath) -> Result<Value, ConfigError
     }
     return Ok(Value::Mapping(result));
   }
-  if let Some(scalar) = node.as_scalar() {
-    if let Ok(resolved) = scalar.resolved() {
-      return yaml_value_to_generic(resolved, path);
-    }
+  if let Some(scalar) = node.as_scalar()
+    && let Ok(resolved) = scalar.resolved()
+  {
+    return yaml_value_to_generic(resolved, path);
   }
   Err(ConfigError::Unsupported(format!(
     "YAML node at `{path}` cannot be projected generically"
@@ -310,7 +310,10 @@ impl YamlConfigDocument {
             "cannot insert at the root path".into(),
           ));
         }
-        let parent = path_string(&path.parent().expect("non-empty path has a parent"))?;
+        let parent_path = path
+          .parent()
+          .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
+        let parent = path_string(&parent_path)?;
         let Some(PathSegment::Key(key)) = path.last() else {
           return Err(ConfigError::Unsupported(
             "generic YAML inserts address mapping keys; use Append for sequences".into(),

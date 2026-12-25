@@ -8,6 +8,11 @@
 //! No UI, CLI, format parser, network client, or Git client is part of this
 //! crate's normal dependencies.
 
+#![expect(
+  clippy::expect_used,
+  reason = "the manager's own locks are never held across callbacks; a poisoned lock is unrecoverable"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};

@@ -141,7 +141,10 @@ fn read_node(node: &KdlNode, path: &ConfigPath) -> Result<Value, ConfigError> {
   if node.entries().iter().all(|entry| entry.name().is_some()) {
     let mut mapping = Mapping::new();
     for entry in node.entries() {
-      let key = entry.name().expect("checked named entry").value();
+      let Some(name) = entry.name() else {
+        return Err(ConfigError::Unsupported("KDL entry has no name".into()));
+      };
+      let key = name.value();
       mapping.insert(key, value_to_generic(entry.value())?);
     }
     if let Some(children) = node.children() {
@@ -251,10 +254,9 @@ impl KdlConfigDocument {
         return Ok(());
       }
       if node.entries().len() == 1 && node.entries()[0].name().is_none() {
-        let entry = node
-          .entries_mut()
-          .first_mut()
-          .expect("checked single entry");
+        let Some(entry) = node.entries_mut().first_mut() else {
+          return Err(ConfigError::NotFound(path.clone()));
+        };
         replace_entry_value(entry, kdl_value);
         return Ok(());
       }
@@ -266,7 +268,9 @@ impl KdlConfigDocument {
     let node_key = node.name().value().to_owned();
     let entry_key = entry.and_then(|entry| entry.name().map(|name| name.value().to_owned()));
     if entry_key.is_none() {
-      let parent_path = path.parent().expect("non-empty path has a parent");
+      let parent_path = path
+        .parent()
+        .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
       let Some(PathSegment::Key(last_key)) = path.segments().last() else {
         return Err(ConfigError::Unsupported(
           "KDL positional arguments are not indexed paths".into(),
@@ -298,10 +302,9 @@ impl KdlConfigDocument {
         .and_then(|children| children.get_mut(last_key))
         .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
       if target.entries().len() == 1 && target.entries()[0].name().is_none() {
-        let entry = target
-          .entries_mut()
-          .first_mut()
-          .expect("checked single entry");
+        let Some(entry) = target.entries_mut().first_mut() else {
+          return Err(ConfigError::NotFound(path.clone()));
+        };
         replace_entry_value(entry, kdl_value);
         return Ok(());
       }
@@ -313,7 +316,9 @@ impl KdlConfigDocument {
         "node `{node_key}` is a mapping; set a property or child instead"
       )));
     }
-    let entry_key = entry_key.expect("checked above");
+    let Some(entry_key) = entry_key else {
+      return Err(ConfigError::NotFound(path.clone()));
+    };
     let rest = path.segments();
     let root = match &rest[0] {
       PathSegment::Key(root) => root,
@@ -367,7 +372,9 @@ impl KdlConfigDocument {
       self.document.nodes_mut().push(node);
       return Ok(());
     }
-    let parent_path = path.parent().expect("non-empty path has a parent");
+    let parent_path = path
+      .parent()
+      .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
     let Some(PathSegment::Key(new_key)) = path.segments().last() else {
       return Err(ConfigError::Unsupported(
         "KDL positional arguments are not indexed paths".into(),
@@ -451,7 +458,9 @@ impl KdlConfigDocument {
     let (node, entry) = self.locate(path)?;
     let entry_name = entry.and_then(|entry| entry.name().map(|name| name.value().to_owned()));
     let _ = node;
-    let parent_path = path.parent().expect("non-empty path has a parent");
+    let parent_path = path
+      .parent()
+      .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
     let Some(PathSegment::Key(parent_key)) = parent_path.segments().last() else {
       return Err(ConfigError::Unsupported(
         "KDL positional arguments are not indexed paths".into(),

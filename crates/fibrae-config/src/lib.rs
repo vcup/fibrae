@@ -756,9 +756,13 @@ fn apply_one(root: &mut Value, edit: &ConfigEdit) -> Result<(), ConfigError> {
         *root = value.clone();
         return Ok(());
       }
-      let parent = path.parent().expect("non-empty path has a parent");
+      let parent = path
+        .parent()
+        .ok_or_else(|| ConfigError::InvalidEdit("path has no parent".into()))?;
       let target = value_at_mut(root, &parent)?;
-      let segment = path.last().expect("non-empty path has a last segment");
+      let segment = path
+        .last()
+        .ok_or_else(|| ConfigError::InvalidEdit("path has no final segment".into()))?;
       match (target, segment) {
         (Value::Mapping(mapping), PathSegment::Key(key)) => {
           mapping.insert(key.clone(), value.clone());
@@ -783,7 +787,9 @@ fn apply_one(root: &mut Value, edit: &ConfigEdit) -> Result<(), ConfigError> {
         .parent()
         .ok_or_else(|| ConfigError::InvalidEdit("cannot insert at the root path".into()))?;
       let target = value_at_mut(root, &parent)?;
-      let segment = path.last().expect("non-empty path has a last segment");
+      let segment = path
+        .last()
+        .ok_or_else(|| ConfigError::InvalidEdit("path has no final segment".into()))?;
       match (target, segment) {
         (Value::Mapping(mapping), PathSegment::Key(key)) => {
           if mapping.contains_key(key) {
@@ -813,7 +819,9 @@ fn apply_one(root: &mut Value, edit: &ConfigEdit) -> Result<(), ConfigError> {
         .parent()
         .ok_or_else(|| ConfigError::InvalidEdit("cannot remove the root path".into()))?;
       let target = value_at_mut(root, &parent)?;
-      let segment = path.last().expect("non-empty path has a last segment");
+      let segment = path
+        .last()
+        .ok_or_else(|| ConfigError::InvalidEdit("path has no final segment".into()))?;
       match (target, segment) {
         (Value::Mapping(mapping), PathSegment::Key(key)) => {
           mapping
@@ -996,6 +1004,7 @@ mod serde_impls {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "unit tests assert on fixture data")]
 mod tests {
   use super::*;
 

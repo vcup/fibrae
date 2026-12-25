@@ -1,5 +1,10 @@
 //! Distribution verification, store, and resolution tests.
 
+#![expect(
+  clippy::expect_used,
+  reason = "tests and examples assert on fixture data"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

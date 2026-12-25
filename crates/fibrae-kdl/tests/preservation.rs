@@ -1,5 +1,10 @@
 //! Lossless KDL round-trip and edit-preservation tests.
 
+#![expect(
+  clippy::expect_used,
+  reason = "tests and examples assert on fixture data"
+)]
+
 use fibrae_config::{ConfigBinding, ConfigDocument, ConfigEdit, ConfigPath, ConfigStore, Value};
 use fibrae_kdl::{KdlConfigDocument, KdlConfigStore};
 
