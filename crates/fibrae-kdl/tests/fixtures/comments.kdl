@@ -1,0 +1,10 @@
+// leading comment
+
+server {
+  // nested comment
+  port 8080
+
+  host localhost // trailing comment
+}
+
+// trailing comment

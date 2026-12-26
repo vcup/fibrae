@@ -1,0 +1,5 @@
+# tagged values
+plain: 1
+local: !custom value
+core: !!str 12
+non_specific: ! 1

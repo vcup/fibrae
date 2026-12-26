@@ -55,10 +55,14 @@ cargo run -p fibrae-kdl --example edit
 cargo run -p fibrae-yaml --example edit
 ```
 
-The manager example composes a real artifact host and fixture package, shows
-source scanning, a plan and approval, activation, snapshot output, and
-uninstall. The adapter examples edit a commented KDL/YAML document without
-reformatting it.
+The manager example composes a real artifact host and fixture packages (one
+with a dependency), runs the lifecycle with both the KDL and YAML
+configuration stores, and prints source scanning, verification reports,
+plans, approvals, configuration reads and plans, update, rollback, events,
+snapshots, and uninstall results. It also returns a serializable view model
+showing how a future UI would consume snapshots, plans, events, and history.
+The adapter examples edit a commented KDL/YAML document without reformatting
+it.
 
 ## Design
 

@@ -22,12 +22,14 @@ use std::sync::{Arc, Mutex};
 
 use fibrae_abi::{AbiDescriptor, ArtifactId};
 use fibrae_artifacts::{ArtifactDescriptor, ArtifactGeneration, ArtifactHost, ArtifactSource};
-use fibrae_config::{ConfigBinding, ConfigEdit, ConfigError, ConfigPath, ConfigStore, Value};
+use fibrae_config::{
+  ConfigBinding, ConfigEdit, ConfigError, ConfigPath, ConfigStore, Schema, Value,
+};
 use fibrae_distribution::{
   Candidate, Dependency, DistributionError, InstalledPackage, LocalPackage, Manifest,
   PackageSource, PackageStore, PolicyDecision, ResolutionError, Sources,
   TrustPolicy as PackageTrustPolicy, VerificationReportRecord, abi_compatible, digest_bytes,
-  read_local_package, resolve, verify_local_package,
+  read_local_package, resolve_preferring, verify_local_package,
 };
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,10 @@ pub mod codes {
   pub const INVALID_REQUEST: &str = "invalid_request";
   /// Durable state is corrupt.
   pub const CORRUPT_STATE: &str = "corrupt_state";
+  /// Durable state or a journal needs operator recovery before it can be used.
+  pub const RECOVERY_REQUIRED: &str = "recovery_required";
+  /// The package is currently active and cannot be removed.
+  pub const CURRENT_PACKAGE: &str = "current_package";
   /// Filesystem or locking failed.
   pub const IO: &str = "io";
 }
@@ -107,6 +113,10 @@ pub enum ManagerError {
   InvalidRequest(String),
   /// Durable state is corrupt.
   CorruptState(String),
+  /// Durable state or a journal needs operator recovery.
+  RecoveryRequired(String),
+  /// The package is currently active.
+  CurrentPackage(String),
   /// Filesystem or locking failed.
   Io(String),
 }
@@ -133,6 +143,8 @@ impl ManagerError {
       Self::Config(_) => codes::CONFIG,
       Self::InvalidRequest(_) => codes::INVALID_REQUEST,
       Self::CorruptState(_) => codes::CORRUPT_STATE,
+      Self::RecoveryRequired(_) => codes::RECOVERY_REQUIRED,
+      Self::CurrentPackage(_) => codes::CURRENT_PACKAGE,
       Self::Io(_) => codes::IO,
     }
   }
@@ -156,6 +168,8 @@ impl std::fmt::Display for ManagerError {
       Self::Config(message) => write!(f, "configuration error: {message}"),
       Self::InvalidRequest(message) => write!(f, "invalid request: {message}"),
       Self::CorruptState(message) => write!(f, "corrupt manager state: {message}"),
+      Self::RecoveryRequired(message) => write!(f, "manager recovery required: {message}"),
+      Self::CurrentPackage(message) => write!(f, "package is active: {message}"),
       Self::Io(message) => write!(f, "manager I/O error: {message}"),
     }
   }
@@ -172,7 +186,7 @@ impl From<DistributionError> for ManagerError {
       DistributionError::Payload(message) => Self::PolicyDenied(message),
       DistributionError::NotInstalled(message) => Self::NotInstalled(message),
       DistributionError::AlreadyInstalled(message) => Self::InvalidRequest(message),
-      DistributionError::CurrentPackage(message) => Self::ReverseDependency(message),
+      DistributionError::CurrentPackage(message) => Self::CurrentPackage(message),
       DistributionError::CorruptState(message) => Self::CorruptState(message),
       DistributionError::UnsupportedSource(message) => Self::InvalidRequest(message),
       DistributionError::Busy => Self::Busy,
@@ -194,7 +208,7 @@ impl From<ResolutionError> for ManagerError {
 }
 
 /// A host request to the manager.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
   /// Install a package and its dependencies without activating it.
@@ -233,10 +247,17 @@ pub enum Request {
     /// Also remove reverse dependents.
     cascade: bool,
   },
+  /// Validate and apply configuration edits to the installed package.
+  Configure {
+    /// Artifact ID.
+    id: String,
+    /// Generic edits applied transactionally.
+    edits: Vec<ConfigEdit>,
+  },
 }
 
 /// One step in a plan.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum Step {
   /// Install an exact version.
@@ -264,6 +285,13 @@ pub enum Step {
     id: String,
     /// Version.
     version: String,
+  },
+  /// Apply configuration edits through the configured store.
+  Configure {
+    /// Artifact ID.
+    id: String,
+    /// Generic edits applied transactionally.
+    edits: Vec<ConfigEdit>,
   },
 }
 
@@ -417,8 +445,8 @@ pub struct PluginView {
   pub entries: Vec<String>,
   /// Dependencies declared by the current manifest.
   pub dependencies: Vec<Dependency>,
-  /// Whether the current manifest carries a configuration schema.
-  pub has_config_schema: bool,
+  /// Configuration schema declared by the current manifest, when present.
+  pub config_schema: Option<Schema>,
   /// Whether one or more retired generations still have outstanding
   /// artifact-host leases. Removal of such a generation waits for drain.
   pub pending_retirement: bool,
@@ -644,6 +672,10 @@ impl Manager {
     } = config;
     fs::create_dir_all(&root).map_err(io_error)?;
     let store = PackageStore::open(root.join("packages"))?;
+    // Opening reads and possibly recovers durable state. Serialize it with
+    // mutations from other manager instances on the same root so recovery
+    // cannot race an execute or reap.
+    let _lock = StateLock::acquire(&root)?;
     let state = load_state(&root)?;
     let manager = Self {
       root,
@@ -681,6 +713,7 @@ impl Manager {
     let candidates = self.sources.scan()?;
     let installed = self.store.installed()?;
     let manifests = scanned_manifests(&candidates, &installed);
+    let preferred = preferred_manifests(&self.state(), &installed);
     let mut scanned = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
       let directory = candidate
@@ -689,7 +722,8 @@ impl Manager {
         .ok_or_else(|| ManagerError::InvalidRequest("candidate has no local directory".into()))?;
       let local = read_local_package(directory)?;
       let report = verify_local_package(&local, &self.trust)?;
-      let dependency_status = dependency_status_for(&local.manifest, &manifests, &installed);
+      let dependency_status =
+        dependency_status_for(&local.manifest, &manifests, &preferred, &installed);
       scanned.push(ScannedPackage {
         id: local.manifest.id.clone(),
         version: local.manifest.version.to_string(),
@@ -740,8 +774,14 @@ impl Manager {
     let Ok(bytes) = fs::read(&path) else {
       return Ok(());
     };
-    let journal: Journal = serde_json::from_slice(&bytes)
-      .map_err(|error| ManagerError::CorruptState(format!("journal: {error}")))?;
+    // A damaged journal is not silently discarded: an operator must decide
+    // whether to inspect or remove it before the manager can proceed.
+    let journal: Journal = serde_json::from_slice(&bytes).map_err(|error| {
+      ManagerError::RecoveryRequired(format!(
+        "{}: {error}; inspect or remove the journal before opening the manager",
+        path.display()
+      ))
+    })?;
     let mut state = journal.previous;
     state.revision += 1;
     state.history.push(HistoryEntry {
@@ -788,7 +828,7 @@ impl Manager {
         capabilities: Vec::new(),
         entries: Vec::new(),
         dependencies: Vec::new(),
-        has_config_schema: false,
+        config_schema: None,
         pending_retirement: false,
         last_operation: None,
       });
@@ -800,7 +840,7 @@ impl Manager {
         view.capabilities = record.manifest.capabilities.clone();
         view.entries = record.manifest.entries.clone();
         view.dependencies = record.manifest.dependencies.clone();
-        view.has_config_schema = record.manifest.config.is_some();
+        view.config_schema = record.manifest.config.clone();
       }
       if state.previous.get(&id) == Some(&record.manifest.version.to_string()) {
         view.previous = Some(record.manifest.version.to_string());
@@ -837,6 +877,12 @@ impl Manager {
     Ok(views.into_values().collect())
   }
 
+  /// List installed packages for a display layer. This is an alias for
+  /// [`Manager::snapshot`].
+  pub fn list(&self) -> Result<Vec<PluginView>, ManagerError> {
+    self.snapshot()
+  }
+
   /// List installed packages.
   pub fn installed(&self) -> Result<Vec<InstalledPackage>, ManagerError> {
     Ok(self.store.installed()?)
@@ -846,8 +892,30 @@ impl Manager {
   pub fn plan(&self, request: Request) -> Result<Plan, ManagerError> {
     self.refresh_if_idle();
     let state = self.state();
+    // Configuration planning is independent of package sources: it opens the
+    // configured document, applies the edits to a copy, and validates the
+    // result. Nothing is saved and no source is scanned.
+    if let Request::Configure { id, edits } = &request {
+      self.preflight_config(id, edits)?;
+      let step = Step::Configure {
+        id: id.clone(),
+        edits: edits.clone(),
+      };
+      let plan_id = self.next_plan_id(state.revision);
+      return Ok(Plan {
+        id: plan_id,
+        revision: state.revision,
+        request,
+        steps: vec![step],
+        packages: Vec::new(),
+        confirmations: Vec::new(),
+        warnings: Vec::new(),
+      });
+    }
     let installed = self.store.installed()?;
     let candidates = self.sources.scan()?;
+    let manifests = candidate_manifests(&candidates, &installed);
+    let preferred = preferred_manifests(&state, &installed);
     let mut packages: Vec<PlannedPackage> = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
     let mut confirmations = BTreeSet::new();
@@ -874,21 +942,21 @@ impl Manager {
     match &request {
       Request::Install { id, version } => {
         let (manifest, _directory) = select_candidate(&candidates, id, version.as_deref())?;
-        let manifests = candidate_manifests(&candidates, &installed);
-        let resolved = resolve(
+        let resolved = resolve_preferring(
           &[Dependency {
             id: id.clone(),
             requirement: format!("={}", manifest.version),
           }],
           &manifests,
+          &preferred,
         )?;
         check_conflicts(&resolved, &installed)?;
-        for manifest in resolved {
+        for manifest in &resolved {
           add_install_package(
             &self.trust,
             &candidates,
             &installed,
-            &manifest,
+            manifest,
             &mut packages,
             &mut steps,
             &mut warnings,
@@ -915,17 +983,17 @@ impl Manager {
           )));
         }
         let (manifest, _directory) = select_matching(&matching, id, None)?;
-        let manifests = candidate_manifests(&candidates, &installed);
-        let resolved = resolve(
+        let resolved = resolve_preferring(
           &[Dependency {
             id: id.clone(),
             requirement: format!("={}", manifest.version),
           }],
           &manifests,
+          &preferred,
         )?;
         check_conflicts(&resolved, &installed)?;
         for manifest in &resolved {
-          add_install_package(
+          add_activation_package(
             &self.trust,
             &candidates,
             &installed,
@@ -945,20 +1013,30 @@ impl Manager {
       }
       Request::Activate { id, version } => {
         let record = installed_manifest(id, version.as_deref())?;
-        let resolved = resolve(
+        let resolved = resolve_preferring(
           &[Dependency {
             id: id.clone(),
             requirement: format!("={}", record.manifest.version),
           }],
-          &installed_manifests(&installed),
+          &manifests,
+          &preferred,
         )?;
         check_conflicts(&resolved, &installed)?;
-        for manifest in resolved {
-          let record = installed_manifest(&manifest.id, Some(&manifest.version.to_string()))?;
-          packages.push(planned_from_installed(&record));
+        for manifest in &resolved {
+          add_activation_package(
+            &self.trust,
+            &candidates,
+            &installed,
+            manifest,
+            &mut packages,
+            &mut steps,
+            &mut warnings,
+          )?;
+        }
+        for manifest in &resolved {
           steps.push(Step::Activate {
-            id: record.manifest.id.clone(),
-            version: record.manifest.version.to_string(),
+            id: manifest.id.clone(),
+            version: manifest.version.to_string(),
           });
           confirmations.insert(Confirmation::NativeLoad);
         }
@@ -976,25 +1054,36 @@ impl Manager {
           )));
         };
         let record = installed_manifest(id, Some(previous))?;
-        let resolved = resolve(
+        let resolved = resolve_preferring(
           &[Dependency {
             id: id.clone(),
             requirement: format!("={}", record.manifest.version),
           }],
-          &installed_manifests(&installed),
+          &manifests,
+          &preferred,
         )?;
-        for manifest in resolved {
-          let record = installed_manifest(&manifest.id, Some(&manifest.version.to_string()))?;
-          packages.push(planned_from_installed(&record));
+        check_conflicts(&resolved, &installed)?;
+        for manifest in &resolved {
+          add_activation_package(
+            &self.trust,
+            &candidates,
+            &installed,
+            manifest,
+            &mut packages,
+            &mut steps,
+            &mut warnings,
+          )?;
+        }
+        for manifest in &resolved {
           steps.push(Step::Activate {
-            id: record.manifest.id.clone(),
-            version: record.manifest.version.to_string(),
+            id: manifest.id.clone(),
+            version: manifest.version.to_string(),
           });
           confirmations.insert(Confirmation::NativeLoad);
         }
       }
       Request::Uninstall { id, cascade } => {
-        let target = installed_manifest(id, None)?;
+        installed_manifest(id, None)?;
         let dependents = reverse_dependents(&installed, id);
         if !dependents.is_empty() && !cascade {
           return Err(ManagerError::ReverseDependency(format!(
@@ -1002,37 +1091,40 @@ impl Manager {
             dependents.join(", ")
           )));
         }
-        for dependent in &dependents {
-          if self.active_contains(dependent) {
+        // Uninstall removes every installed version of the target and, for a
+        // cascade, every version of each transitive dependent. Deactivate
+        // everything active first, then remove leaves before their
+        // dependencies.
+        let mut targets: Vec<&str> = dependents.iter().map(String::as_str).collect();
+        targets.push(id.as_str());
+        for target in &targets {
+          if self.active_contains(target) {
             steps.push(Step::Deactivate {
-              id: dependent.clone(),
+              id: (*target).to_owned(),
             });
           }
         }
-        if self.active_contains(id) {
-          steps.push(Step::Deactivate { id: id.clone() });
+        for target in &targets {
+          let mut versions: Vec<String> = installed
+            .iter()
+            .filter(|record| record.manifest.id == *target)
+            .map(|record| record.manifest.version.to_string())
+            .collect();
+          versions.sort_by(|left, right| right.cmp(left));
+          for version in versions {
+            steps.push(Step::Remove {
+              id: (*target).to_owned(),
+              version,
+            });
+            confirmations.insert(Confirmation::RemovePackage);
+          }
         }
-        for dependent in &dependents {
-          let record = installed_manifest(dependent, None)?;
-          steps.push(Step::Remove {
-            id: dependent.clone(),
-            version: record.manifest.version.to_string(),
-          });
-          confirmations.insert(Confirmation::RemovePackage);
-        }
-        steps.push(Step::Remove {
-          id: target.manifest.id.clone(),
-          version: target.manifest.version.to_string(),
-        });
-        confirmations.insert(Confirmation::RemovePackage);
       }
+      // Configuration planning returns above without scanning sources.
+      Request::Configure { .. } => unreachable!("configure returned before source scan"),
     }
 
-    let plan_id = {
-      let mut next = self.next_plan.lock().expect("plan counter");
-      *next += 1;
-      format!("{}-{next}", state.revision)
-    };
+    let plan_id = self.next_plan_id(state.revision);
     Ok(Plan {
       id: plan_id,
       revision: state.revision,
@@ -1051,6 +1143,81 @@ impl Manager {
       .expect("manager state lock")
       .active
       .contains_key(id)
+  }
+
+  fn active_version(&self, id: &str) -> Option<String> {
+    self
+      .inner
+      .lock()
+      .expect("manager state lock")
+      .active
+      .get(id)
+      .map(|active| active.version.clone())
+  }
+
+  /// Apply configuration edits through the configured store, validate the
+  /// result against the installed schema, and save only when validation
+  /// succeeds. Returns the redacted value, the change event, and the history
+  /// entry; no secret value appears in either.
+  fn apply_config_edits(
+    &self,
+    id: &str,
+    edits: &[ConfigEdit],
+  ) -> Result<(Value, Event, HistoryEntry), ManagerError> {
+    let record = self.current_record(id)?;
+    let store = self
+      .config
+      .as_ref()
+      .ok_or_else(|| ManagerError::InvalidRequest("no configuration store is configured".into()))?;
+    let binding = ConfigBinding::new(id);
+    let mut document = store.open(&binding)?;
+    document.apply(edits)?;
+    let value = document.read(&ConfigPath::empty())?;
+    validate_config(&record, &value)?;
+    store.save(&binding, document.as_ref())?;
+    let redacted = record
+      .manifest
+      .config
+      .as_ref()
+      .map_or_else(|| value.clone(), |schema| schema.redact(&value));
+    let event = Event {
+      code: "configured".into(),
+      id: id.to_owned(),
+      version: Some(record.manifest.version.to_string()),
+      message: format!("configuration updated for {id}"),
+    };
+    let entry = HistoryEntry {
+      operation: "configure".into(),
+      id: id.to_owned(),
+      version: Some(record.manifest.version.to_string()),
+      succeeded: true,
+      error_code: None,
+      signer: record.report.signer.clone(),
+      payload_digest: Some(record.report.payload_digest.clone()),
+    };
+    Ok((redacted, event, entry))
+  }
+
+  fn next_plan_id(&self, revision: u64) -> String {
+    let mut next = self.next_plan.lock().expect("plan counter");
+    *next += 1;
+    format!("{revision}-{next}")
+  }
+
+  /// Validate configuration edits without saving. Opens the configured
+  /// document, applies the edits to a copy, validates the result against the
+  /// installed schema, and discards the copy.
+  fn preflight_config(&self, id: &str, edits: &[ConfigEdit]) -> Result<(), ManagerError> {
+    let record = self.current_record(id)?;
+    let store = self
+      .config
+      .as_ref()
+      .ok_or_else(|| ManagerError::InvalidRequest("no configuration store is configured".into()))?;
+    let binding = ConfigBinding::new(id);
+    let mut document = store.open(&binding)?;
+    document.apply(edits)?;
+    let value = document.read(&ConfigPath::empty())?;
+    validate_config(&record, &value)
   }
 
   /// Execute a plan that still matches current state and has approval for
@@ -1092,10 +1259,11 @@ impl Manager {
     let mut events = Vec::new();
     let result = self.run_steps(plan, approval.is_some(), &mut events);
     match result {
-      Ok(mut history) => {
+      Ok(history) => {
         let mut state = self.inner.lock().expect("manager state lock").state.clone();
         state.revision = previous_state.revision + 1;
-        state.history.append(&mut history);
+        // Keep the entries for the result; `append` would drain them.
+        state.history.extend(history.iter().cloned());
         trim_history(&mut state.history);
         write_state(&self.root, &state)?;
         self.inner.lock().expect("manager state lock").state = state.clone();
@@ -1160,9 +1328,14 @@ impl Manager {
   }
 
   fn write_journal(&self, previous: &State, request: &Request) -> Result<(), ManagerError> {
+    // The journal records the operation for recovery and audit, not its
+    // payload. Configuration edits may contain host-supplied secrets, so the
+    // persisted request keeps the operation and target but drops edit values.
+    // Recovery restores the previous state and does not reapply edits.
+    let request = journal_request(request);
     let journal = Journal {
       previous: previous.clone(),
-      request: request.clone(),
+      request,
     };
     let path = self.root.join("journal.json");
     let temporary = self.root.join("journal.json.tmp");
@@ -1224,7 +1397,20 @@ impl Manager {
         Step::Deactivate { id } => {
           self.deactivate(id, events, &mut history)?;
         }
+        Step::Configure { id, edits } => {
+          let (_, event, entry) = self.apply_config_edits(id, edits)?;
+          events.push(event);
+          history.push(entry);
+        }
         Step::Remove { id, version } => {
+          // Runtime retirement precedes removal. A hand-built plan that tries
+          // to remove the active generation without deactivating it is
+          // refused rather than deleting files under a loaded library.
+          if self.active_version(id).as_deref() == Some(version.as_str()) {
+            return Err(ManagerError::CurrentPackage(format!(
+              "{id} {version} is active; deactivate it before removal"
+            )));
+          }
           let artifact_id = ArtifactId::new(id.clone()).map_err(abi_error)?;
           let parsed = version
             .parse::<Version>()
@@ -1528,17 +1714,19 @@ impl Manager {
         return Err(error);
       }
     };
+    // Release the manager's own prepare lease before checking: only a lease
+    // held by the lifecycle proves the plugin is active. The prepare lease
+    // would otherwise mask a lifecycle that took none.
+    drop(prepare_lease);
     let leases = self.host.leases(&artifact_id, generation).unwrap_or(0);
     if leases == 0 {
       let _ = plugin.deactivate();
       let _ = self.host.retire(&artifact_id, generation);
       self.restore_previous_generation(id);
-      drop(prepare_lease);
       return Err(ManagerError::Lifecycle(
         "lifecycle adapter did not hold an artifact lease".into(),
       ));
     }
-    drop(prepare_lease);
     let mut inner = self.inner.lock().expect("manager state lock");
     let previous_active = inner.active.insert(
       id.to_owned(),
@@ -1664,34 +1852,45 @@ impl Manager {
   /// Apply generic configuration edits transactionally, validate them against
   /// the installed schema, and save through the configured store.
   pub fn write_config(&self, id: &str, edits: &[ConfigEdit]) -> Result<Value, ManagerError> {
-    let record = self.current_record(id)?;
-    let store = self
-      .config
-      .as_ref()
-      .ok_or_else(|| ManagerError::InvalidRequest("no configuration store is configured".into()))?;
-    let binding = ConfigBinding::new(id);
-    let mut document = store.open(&binding)?;
-    document.apply(edits)?;
-    let value = document.read(&ConfigPath::empty())?;
-    if let Some(schema) = &record.manifest.config {
-      let diagnostics = schema.validate(&value);
-      if !diagnostics.is_empty() {
-        return Err(ManagerError::Config(format!(
-          "configuration failed validation: {}",
-          diagnostics
-            .iter()
-            .map(|diagnostic| format!("{}: {}", diagnostic.path, diagnostic.message))
-            .collect::<Vec<_>>()
-            .join("; ")
-        )));
-      }
+    if self
+      .busy
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .is_err()
+    {
+      return Err(ManagerError::Busy);
     }
-    store.save(&binding, document.as_ref())?;
-    let redacted = record
-      .manifest
-      .config
-      .as_ref()
-      .map_or_else(|| value.clone(), |schema| schema.redact(&value));
+    let _busy = BusyGuard(&self.busy);
+    let _lock = StateLock::acquire(&self.root)?;
+    let previous = load_state(&self.root)?;
+    self.inner.lock().expect("manager state lock").state = previous.clone();
+    // Record the intent like any other mutation. The journal never holds edit
+    // values; recovery restores the previous state and does not replay them.
+    self.write_journal(
+      &previous,
+      &Request::Configure {
+        id: id.to_owned(),
+        edits: edits.to_vec(),
+      },
+    )?;
+    let (redacted, event, entry) = match self.apply_config_edits(id, edits) {
+      Ok(applied) => applied,
+      Err(error) => {
+        // The write failed before saving; the intent journal is no longer
+        // needed and the previous state stands.
+        let _ = fs::remove_file(self.root.join("journal.json"));
+        return Err(error);
+      }
+    };
+    let mut state = previous;
+    state.revision += 1;
+    state.history.push(entry);
+    trim_history(&mut state.history);
+    write_state(&self.root, &state)?;
+    self.inner.lock().expect("manager state lock").state = state;
+    let _ = fs::remove_file(self.root.join("journal.json"));
+    if let Some(sink) = &self.events {
+      let _ = catch_unwind(AssertUnwindSafe(|| sink.emit(&event)));
+    }
     Ok(redacted)
   }
 
@@ -1780,28 +1979,71 @@ fn load_state(root: &Path) -> Result<State, ManagerError> {
   let path = root.join("state.json");
   match fs::read(&path) {
     Ok(bytes) => {
-      let mut state: State = serde_json::from_slice(&bytes)
-        .map_err(|error| ManagerError::CorruptState(format!("{}: {error}", path.display())))?;
+      let mut state: State = match serde_json::from_slice(&bytes) {
+        Ok(state) => state,
+        Err(error) => {
+          let backup = root.join(STATE_BACKUP_FILE);
+          if backup.exists() {
+            return Err(ManagerError::RecoveryRequired(format!(
+              "{}: {error}; a previous generation is available at {}",
+              path.display(),
+              backup.display()
+            )));
+          }
+          return Err(ManagerError::CorruptState(format!(
+            "{}: {error}",
+            path.display()
+          )));
+        }
+      };
       trim_history(&mut state.history);
       Ok(state)
     }
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+      // A missing current file with a previous generation present is not a
+      // fresh manager: refuse to guess and require an operator to restore it.
+      let backup = root.join(STATE_BACKUP_FILE);
+      if backup.exists() {
+        return Err(ManagerError::RecoveryRequired(format!(
+          "{} is missing; a previous generation is available at {}",
+          path.display(),
+          backup.display()
+        )));
+      }
+      Ok(State::default())
+    }
     Err(error) => Err(io_error(error)),
   }
 }
 
 fn write_state(root: &Path, state: &State) -> Result<(), ManagerError> {
   let path = root.join("state.json");
-  let temporary = root.join("state.json.tmp");
-  fs::write(
-    &temporary,
-    serde_json::to_vec_pretty(state).map_err(|error| ManagerError::Io(error.to_string()))?,
-  )
-  .map_err(io_error)?;
-  File::open(&temporary)
+  let bytes =
+    serde_json::to_vec_pretty(state).map_err(|error| ManagerError::Io(error.to_string()))?;
+  // Keep the previous generation before replacing the current one. The
+  // backup is written atomically so a crash cannot leave it truncated.
+  if path.exists() {
+    let backup = root.join(STATE_BACKUP_FILE);
+    let previous = fs::read(&path).map_err(io_error)?;
+    write_atomic_file(&root.join(STATE_BACKUP_TMP), &backup, &previous)?;
+  }
+  write_atomic_file(&root.join(STATE_TMP), &path, &bytes)
+}
+
+const STATE_BACKUP_FILE: &str = "state.json.bak";
+const STATE_BACKUP_TMP: &str = "state.json.bak.tmp";
+const STATE_TMP: &str = "state.json.tmp";
+
+fn write_atomic_file(
+  temporary: &Path,
+  destination: &Path,
+  bytes: &[u8],
+) -> Result<(), ManagerError> {
+  fs::write(temporary, bytes).map_err(io_error)?;
+  File::open(temporary)
     .and_then(|file| file.sync_all())
     .map_err(io_error)?;
-  fs::rename(&temporary, &path).map_err(io_error)
+  fs::rename(temporary, destination).map_err(io_error)
 }
 
 fn request_code(request: &Request) -> &'static str {
@@ -1812,6 +2054,7 @@ fn request_code(request: &Request) -> &'static str {
     Request::Deactivate { .. } => "deactivate",
     Request::Rollback { .. } => "rollback",
     Request::Uninstall { .. } => "uninstall",
+    Request::Configure { .. } => "configure",
   }
 }
 
@@ -1822,7 +2065,43 @@ fn request_id(request: &Request) -> &str {
     | Request::Activate { id, .. }
     | Request::Deactivate { id }
     | Request::Rollback { id }
-    | Request::Uninstall { id, .. } => id,
+    | Request::Uninstall { id, .. }
+    | Request::Configure { id, .. } => id,
+  }
+}
+
+fn validate_config(record: &InstalledPackage, value: &Value) -> Result<(), ManagerError> {
+  let Some(schema) = &record.manifest.config else {
+    return Err(ManagerError::InvalidRequest(format!(
+      "package `{}` declares no configuration schema",
+      record.manifest.id
+    )));
+  };
+  let diagnostics = schema.validate(value);
+  if diagnostics.is_empty() {
+    return Ok(());
+  }
+  Err(ManagerError::Config(format!(
+    "configuration failed validation: {}",
+    diagnostics
+      .iter()
+      .map(|diagnostic| format!("{}: {}", diagnostic.path, diagnostic.message))
+      .collect::<Vec<_>>()
+      .join("; ")
+  )))
+}
+
+/// The request persisted in the recovery journal. Configuration edit values
+/// may be host-supplied secrets and are never written to disk; the journal
+/// keeps only the operation and target because recovery restores the previous
+/// state and does not replay the request.
+fn journal_request(request: &Request) -> Request {
+  match request {
+    Request::Configure { id, .. } => Request::Configure {
+      id: id.clone(),
+      edits: Vec::new(),
+    },
+    other => other.clone(),
   }
 }
 
@@ -1888,14 +2167,16 @@ fn scanned_manifests(candidates: &[Candidate], installed: &[InstalledPackage]) -
 fn dependency_status_for(
   manifest: &Manifest,
   manifests: &[Manifest],
+  preferred: &[Manifest],
   installed: &[InstalledPackage],
 ) -> DependencyStatus {
-  let resolved = resolve(
+  let resolved = resolve_preferring(
     &[Dependency {
       id: manifest.id.clone(),
       requirement: format!("={}", manifest.version),
     }],
     manifests,
+    preferred,
   );
   match resolved.and_then(|resolved| check_conflicts(&resolved, installed)) {
     Ok(()) => DependencyStatus::Satisfied,
@@ -1942,9 +2223,24 @@ fn check_conflicts(
   Ok(())
 }
 
-fn installed_manifests(installed: &[InstalledPackage]) -> Vec<Manifest> {
-  installed
-    .iter()
+/// Installed manifests in preference order for resolution: the selected
+/// current version first, then every other installed version, newest first.
+/// Resolving against these keeps an installed selection stable when a source
+/// also offers a higher version that still satisfies a dependency range.
+fn preferred_manifests(state: &State, installed: &[InstalledPackage]) -> Vec<Manifest> {
+  let mut ordered: Vec<&InstalledPackage> = installed.iter().collect();
+  ordered.sort_by(|left, right| {
+    let left_current =
+      state.current.get(&left.manifest.id) == Some(&left.manifest.version.to_string());
+    let right_current =
+      state.current.get(&right.manifest.id) == Some(&right.manifest.version.to_string());
+    right_current
+      .cmp(&left_current)
+      .then_with(|| right.manifest.version.cmp(&left.manifest.version))
+      .then_with(|| left.manifest.id.cmp(&right.manifest.id))
+  });
+  ordered
+    .into_iter()
     .map(|record| record.manifest.clone())
     .collect()
 }
@@ -2083,6 +2379,32 @@ fn planned_from_installed(record: &InstalledPackage) -> PlannedPackage {
   }
 }
 
+/// Plan an activation prerequisite. A resolved package that is already
+/// installed and matches its manifest needs no install step, but its
+/// provenance is still reported in the plan's package list.
+fn add_activation_package(
+  trust: &PackageTrustPolicy,
+  candidates: &[Candidate],
+  installed: &[InstalledPackage],
+  manifest: &Manifest,
+  packages: &mut Vec<PlannedPackage>,
+  steps: &mut Vec<Step>,
+  warnings: &mut Vec<String>,
+) -> Result<(), ManagerError> {
+  if let Some(record) = installed.iter().find(|record| {
+    record.manifest.id == manifest.id
+      && record.manifest.version == manifest.version
+      && &record.manifest == manifest
+  }) {
+    // Already installed with matching content: activation needs no install.
+    packages.push(planned_from_installed(record));
+    return Ok(());
+  }
+  add_install_package(
+    trust, candidates, installed, manifest, packages, steps, warnings,
+  )
+}
+
 fn trim_history(history: &mut Vec<HistoryEntry>) {
   let excess = history.len().saturating_sub(HISTORY_LIMIT);
   if excess > 0 {
@@ -2091,21 +2413,54 @@ fn trim_history(history: &mut Vec<HistoryEntry>) {
 }
 
 fn reverse_dependents(installed: &[InstalledPackage], target: &str) -> Vec<String> {
-  let mut dependents: BTreeSet<String> = BTreeSet::new();
+  // Walk reverse edges transitively. The result is a reverse topological
+  // order: a dependent with no remaining dependents of its own comes first,
+  // so a cascade removes leaves before the packages they depend on. Visited
+  // nodes make cycles safe, and the ID tie-break keeps ordering deterministic.
+  let mut reverse: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
   for record in installed {
-    if record.manifest.id == target {
-      continue;
-    }
-    if record
-      .manifest
-      .dependencies
-      .iter()
-      .any(|dependency| dependency.id == target)
-    {
-      dependents.insert(record.manifest.id.clone());
+    for dependency in &record.manifest.dependencies {
+      reverse
+        .entry(dependency.id.as_str())
+        .or_default()
+        .insert(record.manifest.id.as_str());
     }
   }
-  dependents.into_iter().collect()
+  let mut remaining: BTreeSet<&str> = BTreeSet::new();
+  let mut frontier = vec![target];
+  while let Some(id) = frontier.pop() {
+    for dependent in reverse.get(id).into_iter().flatten() {
+      if *dependent != target && remaining.insert(dependent) {
+        frontier.push(dependent);
+      }
+    }
+  }
+  let mut ordered = Vec::with_capacity(remaining.len());
+  while !remaining.is_empty() {
+    let next = remaining
+      .iter()
+      .find(|candidate| {
+        // A candidate is a leaf when nothing else still to be removed depends
+        // on it.
+        !reverse
+          .get(*candidate)
+          .is_some_and(|dependents| dependents.iter().any(|other| remaining.contains(other)))
+      })
+      .copied();
+    let Some(next) = next else {
+      // A cycle among dependents: fall back to deterministic order so the
+      // plan still deactivates and removes every member.
+      let first = remaining.first().copied();
+      if let Some(first) = first {
+        remaining.remove(first);
+        ordered.push(first);
+      }
+      continue;
+    };
+    remaining.remove(next);
+    ordered.push(next);
+  }
+  ordered.into_iter().map(str::to_owned).collect()
 }
 
 /// Validate a version requirement against a version.

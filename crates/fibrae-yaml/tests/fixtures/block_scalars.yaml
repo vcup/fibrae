@@ -1,0 +1,18 @@
+# block scalars and escape lines
+continued: "one \
+  two"
+escaped: "line one\nline two\t\u00e9\"q\""
+single: 'it''s'
+literal: |-
+  one
+  two
+literal_keep: |+
+  three
+
+folded: >-
+  four
+  five
+indented: |2
+    six
+    seven
+# footer

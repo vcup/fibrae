@@ -11,10 +11,14 @@
   gates, and leases. It knows no configuration format or domain.
 - **Manager**: headless orchestration of discovery, trust, dependency
   resolution, install, activation, rollback, uninstall, configuration, events,
-  and history. It does not include a UI.
+  and history. It does not include a UI. Plans are side-effect-free; a
+  configuration plan validates edits through the configured store without
+  saving them. Durable state keeps a previous-generation backup, and damaged
+  state or a damaged journal reports `recovery_required` for an operator.
 - **Config abstraction**: format-neutral values, schema, paths, diagnostics,
   edits, and store contracts. KDL and YAML are optional adapters, never core
-  dependencies.
+  dependencies. A secret read yields a display-only `Value::Redacted` that
+  carries no original text and cannot be written back.
 - **Format-preserving edit**: a change that leaves every untouched byte of a
   document unchanged, including comments, blank lines, and whitespace.
 

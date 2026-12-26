@@ -1,0 +1,7 @@
+# shared defaults
+defaults: &defaults  # anchored mapping
+  host: localhost
+  port: 8080
+service:
+  database: *defaults
+  retries: 3

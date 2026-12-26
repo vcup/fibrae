@@ -231,6 +231,9 @@ pub enum Value {
   Float(f64),
   /// String.
   String(String),
+  /// A secret value replaced for display. It carries no original text and
+  /// cannot be written back; a document read returns the real value.
+  Redacted,
   /// Ordered sequence.
   Sequence(Vec<Value>),
   /// Ordered mapping with string keys.
@@ -263,6 +266,16 @@ impl Value {
       };
     }
     Ok(current)
+  }
+
+  /// Whether this value or any descendant is a display-only redacted scalar.
+  pub fn contains_redacted(&self) -> bool {
+    match self {
+      Self::Redacted => true,
+      Self::Sequence(values) => values.iter().any(Self::contains_redacted),
+      Self::Mapping(mapping) => mapping.iter().any(|(_, value)| value.contains_redacted()),
+      _ => false,
+    }
   }
 }
 
@@ -447,6 +460,11 @@ pub struct Field {
   /// Whether the value must be redacted in reads and reports.
   #[cfg_attr(feature = "serde", serde(default))]
   pub secret: bool,
+  /// Whether lower-priority writers, such as user or environment layers,
+  /// must not change this field. Informational for hosts; validation does
+  /// not enforce precedence.
+  #[cfg_attr(feature = "serde", serde(default))]
+  pub protected: bool,
   /// Default value, informational for hosts.
   #[cfg_attr(feature = "serde", serde(default))]
   pub default: Option<Value>,
@@ -463,6 +481,7 @@ impl Field {
       schema,
       required: false,
       secret: false,
+      protected: false,
       default: None,
       description: None,
     }
@@ -477,6 +496,12 @@ impl Field {
   /// Mark the field secret.
   pub fn secret(mut self) -> Self {
     self.secret = true;
+    self
+  }
+
+  /// Mark the field protected from lower-priority writers.
+  pub fn protected(mut self) -> Self {
+    self.protected = true;
     self
   }
 }
@@ -511,7 +536,7 @@ impl Schema {
         for (key, value) in mapping.iter() {
           if let Some(field) = fields.iter().find(|field| field.name == key) {
             if field.secret {
-              redacted.insert(key, Value::String("<redacted>".into()));
+              redacted.insert(key, Value::Redacted);
             } else {
               redacted.insert(key, field.schema.redact(value));
             }
@@ -535,6 +560,11 @@ fn validate_at(
   path: &ConfigPath,
   diagnostics: &mut Vec<Diagnostic>,
 ) {
+  if matches!(value, Value::Redacted) {
+    // A redacted scalar stands for a value the schema already accepted.
+    // It carries no text to validate and is never written back.
+    return;
+  }
   match schema {
     Schema::Any | Schema::Opaque => {}
     Schema::Null => {
@@ -686,6 +716,8 @@ fn validate_at(
 
 /// One edit against a generic configuration document.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "edit", rename_all = "snake_case"))]
 pub enum ConfigEdit {
   /// Replace a value, creating a missing mapping key.
   Set {
@@ -921,6 +953,10 @@ mod serde_impls {
         Self::Integer(value) => serializer.serialize_i64(*value),
         Self::Float(value) => serializer.serialize_f64(*value),
         Self::String(value) => serializer.serialize_str(value),
+        // A redacted scalar is display-only. It serializes as the marker
+        // string so reports and diagnostics never expose a secret, and a
+        // deserializer produces a plain string (see `Schema::redact`).
+        Self::Redacted => serializer.serialize_str("<redacted>"),
         Self::Sequence(values) => values.serialize(serializer),
         Self::Mapping(mapping) => mapping.serialize(serializer),
       }
@@ -1161,12 +1197,17 @@ mod tests {
     let redacted = schema.redact(&value);
     assert_eq!(
       redacted.get(&ConfigPath::key("token")),
-      Ok(&Value::String("<redacted>".into()))
+      Ok(&Value::Redacted)
     );
     assert_eq!(
       redacted.get(&ConfigPath::keys(["nested", "password"])),
-      Ok(&Value::String("<redacted>".into()))
+      Ok(&Value::Redacted)
     );
+    assert!(redacted.contains_redacted());
+    assert!(!value.contains_redacted());
+    // A redacted scalar stands for a value the schema already accepted, so a
+    // report can be validated again without a false type error.
+    assert!(schema.validate(&redacted).is_empty());
   }
 
   #[test]
@@ -1204,5 +1245,42 @@ mod tests {
     let json = serde_json::to_string(&value).expect("value serializes");
     let decoded: Value = serde_json::from_str(&json).expect("value deserializes");
     assert_eq!(decoded, value);
+
+    // A redacted scalar serializes as the marker string and deserializes as a
+    // plain string; it never round-trips back into a secret value.
+    assert_eq!(
+      serde_json::to_string(&Value::Redacted).expect("redacted serializes"),
+      "\"<redacted>\""
+    );
+    assert_eq!(
+      serde_json::from_str::<Value>("\"<redacted>\"").expect("marker deserializes"),
+      Value::String("<redacted>".into())
+    );
+
+    let edit = ConfigEdit::set(ConfigPath::keys(["nested", "port"]), Value::Integer(8080));
+    let json = serde_json::to_string(&edit).expect("edit serializes");
+    assert!(json.contains("\"edit\":\"set\""), "{json}");
+    let decoded: ConfigEdit = serde_json::from_str(&json).expect("edit deserializes");
+    assert_eq!(decoded, edit);
+
+    // Protected is informational and optional in serialized schemas. Older
+    // manifests without the flag still deserialize, and a protected field
+    // round-trips without changing validation.
+    let legacy: Field =
+      serde_json::from_str("{\"name\":\"port\",\"schema\":{\"type\":\"integer\"}}")
+        .expect("legacy field deserializes");
+    assert!(!legacy.protected);
+    let protected = Field::new(
+      "name",
+      Schema::String {
+        min_len: None,
+        max_len: None,
+      },
+    )
+    .protected();
+    let json = serde_json::to_string(&protected).expect("protected field serializes");
+    assert!(json.contains("\"protected\":true"), "{json}");
+    let decoded: Field = serde_json::from_str(&json).expect("protected field deserializes");
+    assert_eq!(decoded, protected);
   }
 }

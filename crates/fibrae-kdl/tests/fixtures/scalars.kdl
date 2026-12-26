@@ -1,0 +1,6 @@
+int 1
+hex 0x10
+float 1.5
+boolean #true
+nothing #null
+string "text"

@@ -22,6 +22,16 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
       {
         continue;
       }
+      // Preservation-test fixtures deliberately carry a user's existing
+      // whitespace, including tabs. They are labeled test data under
+      // `tests/fixtures` and excluded from the authored-file tab check.
+      if path
+        .components()
+        .any(|component| component.as_os_str() == "tests")
+        && path.file_name().is_some_and(|name| name == "fixtures")
+      {
+        continue;
+      }
       collect(&path, files);
     } else if path.extension().is_some_and(|extension| {
       matches!(

@@ -128,6 +128,9 @@ fn dependency_closure_has_no_forbidden_crate() {
     "ratatui",
     "crossterm",
     "egui",
+    "reqwest",
+    "ureq",
+    "git2",
   ] {
     assert!(
       !closure.contains(forbidden),

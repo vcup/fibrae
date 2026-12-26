@@ -1,0 +1,6 @@
+# merge key
+base: &base
+  host: localhost
+merged:
+  <<: *base
+  port: 8080

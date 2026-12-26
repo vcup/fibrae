@@ -1,0 +1,9 @@
+# header
+
+server:
+  # keep this comment
+  port: 8080
+
+  host: localhost
+
+# footer

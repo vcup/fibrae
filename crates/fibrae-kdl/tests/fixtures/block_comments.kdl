@@ -1,0 +1,6 @@
+/* leading block */
+node /* inline */ arg
+server {
+  /* inside */
+  port 8080
+}

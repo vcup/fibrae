@@ -16,7 +16,7 @@ workspace = true
 fibrae = { workspace = true }
 fibrae-abi = { workspace = true }
 fibrae-artifacts = { workspace = true }
-fibrae-config = { workspace = true }
+fibrae-config = { workspace = true, features = ["serde"] }
 fibrae-distribution = { workspace = true }
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true }

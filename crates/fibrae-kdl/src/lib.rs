@@ -1,16 +1,32 @@
 //! Lossless KDL v2 configuration documents and file stores.
 //!
-//! The adapter uses the `kdl` crate's formatting-preserving AST. Unedited
-//! documents render byte-identically; edits are transactional and preserve
-//! comments and whitespace that are not part of the edited entry or node.
+//! The adapter uses the `kdl` crate's formatting-preserving AST with strict
+//! KDL v2 parsing (`parse_v2`, no v1 fallback). Unedited documents render
+//! byte-identically, including comments, block comments, blank lines, line
+//! endings, a trailing newline or its absence, quoted identifiers, and escape
+//! lines. Edits are transactional and preserve comments and whitespace that
+//! are not part of the edited entry or node.
+//!
+//! A document whose source the AST cannot render byte-identically (for example
+//! a trailing comment after a child block, or `(type) node` spacing) still
+//! parses and reads, but [`KdlConfigDocument::render`] returns the original
+//! bytes and edits are refused rather than silently reformatting. Every
+//! accepted edit is verified by rendering, reparsing, and comparing semantic
+//! content before it is committed.
+//!
 //! The generic projection is the structural subset: a node with one positional
 //! argument is a scalar, a node with properties or children is a mapping, and
 //! a node with neither is null. Other KDL shapes are reported as unsupported
-//! rather than flattened lossily. `rename` and `append_child` are KDL-specific
-//! helpers outside the generic edit contract because nodes are named.
+//! rather than flattened lossily. [`KdlAddress`] is a typed KDL address that
+//! keeps node and property paths distinct; [`KdlConfigDocument::rename`] and
+//! [`KdlConfigDocument::append_child`] are KDL-specific helpers outside the
+//! generic edit contract because nodes are named.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fibrae_config::{
   ConfigBinding, ConfigDocument, ConfigEdit, ConfigError, ConfigPath, ConfigStore, Mapping, Origin,
@@ -25,7 +41,13 @@ use kdl::{
 #[derive(Clone, Debug)]
 pub struct KdlConfigDocument {
   document: KdlDocument,
+  /// File path for origins; set by [`KdlConfigStore::open`].
   source: Option<String>,
+  /// Whether the AST renders the parsed source byte-identically.
+  lossless: bool,
+  /// The parsed source when the AST cannot render it back. `render` returns
+  /// these bytes and edits are refused.
+  original: Option<String>,
 }
 
 impl KdlConfigDocument {
@@ -33,9 +55,12 @@ impl KdlConfigDocument {
   pub fn parse(source: &str) -> Result<Self, ConfigError> {
     let document =
       KdlDocument::parse_v2(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    let lossless = document.to_string() == source;
     Ok(Self {
       document,
       source: None,
+      lossless,
+      original: (!lossless).then(|| source.to_owned()),
     })
   }
 
@@ -44,14 +69,29 @@ impl KdlConfigDocument {
     &self.document
   }
 
-  /// Render the document exactly as the AST formats it.
+  /// Render the document.
+  ///
+  /// An unedited lossless document renders exactly as its source. A document
+  /// whose source the AST cannot reproduce renders its original bytes, and
+  /// edits on it are refused; see [`KdlConfigDocument::is_lossless`].
   pub fn render(&self) -> String {
-    self.document.to_string()
+    match &self.original {
+      Some(original) => original.clone(),
+      None => self.document.to_string(),
+    }
+  }
+
+  /// Whether the parsed source round-trips through the AST byte-identically.
+  ///
+  /// A lossy document can be read and rendered, but editing it is refused with
+  /// [`ConfigError::Unsupported`] rather than reformatting user text.
+  pub fn is_lossless(&self) -> bool {
+    self.lossless
   }
 
   /// The line ending used by the document; defaults to `\n`.
   pub fn line_ending(&self) -> &'static str {
-    if self.document.to_string().contains("\r\n") {
+    if self.render().contains("\r\n") {
       "\r\n"
     } else {
       "\n"
@@ -96,6 +136,69 @@ impl KdlConfigDocument {
     }
     Ok((node, None))
   }
+
+  /// Read a value at a typed address. A property address reads the property
+  /// on the named node; a node address reads the node as a generic value.
+  pub fn read_address(&self, address: &KdlAddress) -> Result<Value, ConfigError> {
+    let path = address.to_config_path();
+    let mut node = self
+      .document
+      .get(
+        address
+          .nodes()
+          .first()
+          .map(String::as_str)
+          .unwrap_or_default(),
+      )
+      .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
+    for name in address.nodes().iter().skip(1) {
+      node = node
+        .children()
+        .and_then(|children| children.get(name.as_str()))
+        .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
+    }
+    let Some(property) = address.property_name() else {
+      return read_node(node, &path);
+    };
+    let entry = node
+      .entry(property.to_owned())
+      .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
+    value_to_generic(entry.value())
+  }
+
+  /// Source origin for a typed address.
+  pub fn origin_address(&self, address: &KdlAddress) -> Option<Origin> {
+    self.origin(&address.to_config_path())
+  }
+
+  /// Rename the node or property a typed address names.
+  pub fn rename_address(
+    &mut self,
+    address: &KdlAddress,
+    new_name: &str,
+  ) -> Result<(), ConfigError> {
+    validate_name(new_name)?;
+    let address = address.clone();
+    let new_name = new_name.to_owned();
+    self.edit(|next| next.rename_address_in_place(&address, &new_name))
+  }
+
+  /// Append a named child to the node a typed address names.
+  pub fn append_child_address(
+    &mut self,
+    parent: &KdlAddress,
+    name: &str,
+    value: &Value,
+  ) -> Result<(), ConfigError> {
+    if parent.is_property() {
+      return Err(ConfigError::InvalidEdit(
+        "a property address cannot have child nodes".into(),
+      ));
+    }
+    let path = parent.to_config_path().then_key(name);
+    let value = value.clone();
+    self.edit(|next| next.insert(&path, &value))
+  }
 }
 
 /// Split a path into KDL node/property key segments.
@@ -112,17 +215,175 @@ fn key_segments(path: &ConfigPath) -> Result<Vec<&str>, ConfigError> {
     .collect()
 }
 
+/// A typed KDL address.
+///
+/// KDL has two namespaces: named nodes (and their children) and properties on
+/// a node. A generic [`ConfigPath`] cannot say which one the last segment
+/// names, so a property and a child with the same name are ambiguous there.
+/// `KdlAddress` keeps them distinct: `node` segments name nodes and an optional
+/// final property names a property on the last node. It converts to and from a
+/// [`ConfigPath`] when the distinction is not needed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KdlAddress {
+  nodes: Vec<String>,
+  property: Option<String>,
+}
+
+impl KdlAddress {
+  /// An address to a top-level node.
+  pub fn node(name: impl Into<String>) -> Self {
+    Self {
+      nodes: vec![name.into()],
+      property: None,
+    }
+  }
+
+  /// An address to a property on a node.
+  pub fn property(
+    nodes: impl IntoIterator<Item = impl Into<String>>,
+    property: impl Into<String>,
+  ) -> Self {
+    Self {
+      nodes: nodes.into_iter().map(Into::into).collect(),
+      property: Some(property.into()),
+    }
+  }
+
+  /// Append a child node segment.
+  pub fn then_node(mut self, name: impl Into<String>) -> Self {
+    self.property = None;
+    self.nodes.push(name.into());
+    self
+  }
+
+  /// Address a property on the current node.
+  pub fn then_property(mut self, name: impl Into<String>) -> Self {
+    self.property = Some(name.into());
+    self
+  }
+
+  /// The node segments, outermost first.
+  pub fn nodes(&self) -> &[String] {
+    &self.nodes
+  }
+
+  /// The property segment, when the address names a property.
+  pub fn property_name(&self) -> Option<&str> {
+    self.property.as_deref()
+  }
+
+  /// Whether the address names a property rather than a node.
+  pub fn is_property(&self) -> bool {
+    self.property.is_some()
+  }
+
+  /// Convert to the generic path. A property and a child with the same name
+  /// share one generic path; use the typed address to tell them apart.
+  pub fn to_config_path(&self) -> ConfigPath {
+    let mut path = ConfigPath::empty();
+    for node in &self.nodes {
+      path = path.then_key(node.clone());
+    }
+    match &self.property {
+      Some(property) => path.then_key(property.clone()),
+      None => path,
+    }
+  }
+}
+
+impl From<KdlAddress> for ConfigPath {
+  fn from(address: KdlAddress) -> Self {
+    address.to_config_path()
+  }
+}
+
+impl std::fmt::Display for KdlAddress {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str(&self.nodes.join("."))?;
+    if let Some(property) = &self.property {
+      write!(formatter, ".{property}=")?;
+    }
+    Ok(())
+  }
+}
+
+/// Compare two documents by content: formatting and identifier spelling are
+/// ignored, and floats compare by bits with NaN equal to itself so a value
+/// change cannot hide behind the crate's numeric normalization.
+fn semantic_eq(left: &KdlDocument, right: &KdlDocument) -> bool {
+  let mut left = left.clone();
+  let mut right = right.clone();
+  left.clear_format_recursive();
+  right.clear_format_recursive();
+  semantic_document_eq(&left, &right)
+}
+
+fn semantic_document_eq(left: &KdlDocument, right: &KdlDocument) -> bool {
+  left.nodes().len() == right.nodes().len()
+    && left
+      .nodes()
+      .iter()
+      .zip(right.nodes())
+      .all(|(left, right)| semantic_node_eq(left, right))
+}
+
+fn semantic_node_eq(left: &KdlNode, right: &KdlNode) -> bool {
+  semantic_identifier_eq(left.name(), right.name())
+    && match (left.ty(), right.ty()) {
+      (Some(left), Some(right)) => semantic_identifier_eq(left, right),
+      (None, None) => true,
+      _ => false,
+    }
+    && left.entries().len() == right.entries().len()
+    && left
+      .entries()
+      .iter()
+      .zip(right.entries())
+      .all(|(left, right)| semantic_entry_eq(left, right))
+    && match (left.children(), right.children()) {
+      (Some(left), Some(right)) => semantic_document_eq(left, right),
+      (None, None) => true,
+      _ => false,
+    }
+}
+
+fn semantic_entry_eq(left: &KdlEntry, right: &KdlEntry) -> bool {
+  match (left.name(), right.name()) {
+    (Some(left), Some(right)) if !semantic_identifier_eq(left, right) => return false,
+    (None, None) | (Some(_), Some(_)) => {}
+    _ => return false,
+  }
+  match (left.ty(), right.ty()) {
+    (Some(left), Some(right)) if !semantic_identifier_eq(left, right) => return false,
+    (None, None) | (Some(_), Some(_)) => {}
+    _ => return false,
+  }
+  semantic_value_eq(left.value(), right.value())
+}
+
+fn semantic_identifier_eq(left: &KdlIdentifier, right: &KdlIdentifier) -> bool {
+  left.value() == right.value()
+}
+
+fn semantic_value_eq(left: &KdlValue, right: &KdlValue) -> bool {
+  match (left, right) {
+    (KdlValue::Float(left), KdlValue::Float(right)) => left.to_bits() == right.to_bits(),
+    (KdlValue::Float(_), _) | (_, KdlValue::Float(_)) => false,
+    _ => left == right,
+  }
+}
+
 /// Resolve mutable node keys from the document root.
 fn node_at_mut<'a>(
   document: &'a mut KdlDocument,
-  keys: &[&str],
+  keys: &[impl AsRef<str>],
   path: &ConfigPath,
 ) -> Result<&'a mut KdlNode, ConfigError> {
   let Some((first, rest)) = keys.split_first() else {
     return Err(ConfigError::NotFound(path.clone()));
   };
   let node = document
-    .get_mut(first)
+    .get_mut(first.as_ref())
     .ok_or_else(|| ConfigError::NotFound(path.clone()))?;
   if rest.is_empty() {
     Ok(node)
@@ -491,6 +752,11 @@ fn generic_to_kdl(value: &Value) -> Result<KdlValue, ConfigError> {
     Value::Integer(number) => KdlValue::Integer(i128::from(*number)),
     Value::Float(number) => KdlValue::Float(*number),
     Value::String(text) => KdlValue::String(text.clone()),
+    Value::Redacted => {
+      return Err(ConfigError::Unsupported(
+        "redacted values are display-only and cannot be written".into(),
+      ));
+    }
     Value::Sequence(_) | Value::Mapping(_) => {
       return Err(ConfigError::Unsupported(
         "KDL scalar edits accept scalar values; edit structure through node operations".into(),
@@ -623,20 +889,68 @@ impl ConfigDocument for KdlConfigDocument {
   }
 
   fn apply(&mut self, edits: &[ConfigEdit]) -> Result<(), ConfigError> {
-    let mut next = self.clone();
-    for edit in edits {
-      next.apply_one(edit)?;
-    }
-    *self = next;
-    Ok(())
+    self.edit(|next| {
+      for edit in edits {
+        next.apply_one(edit)?;
+      }
+      Ok(())
+    })
   }
 
   fn render(&self) -> String {
-    self.document.to_string()
+    self.render()
   }
 }
 
 impl KdlConfigDocument {
+  /// Run one edit against a clone and commit it only when the result is
+  /// verified.
+  ///
+  /// A document whose source the AST cannot render byte-identically is never
+  /// edited: returning an error leaves the original bytes untouched instead of
+  /// reformatting user text. An accepted edit is rendered, reparsed, and
+  /// compared semantically with the edited AST; the commit happens only when
+  /// the render is idempotent and the content matches.
+  fn edit(
+    &mut self,
+    change: impl FnOnce(&mut Self) -> Result<(), ConfigError>,
+  ) -> Result<(), ConfigError> {
+    if !self.lossless {
+      return Err(ConfigError::Unsupported(
+        "this KDL document cannot be rendered byte-identically; edits are refused rather than reformatting user text".into(),
+      ));
+    }
+    let mut next = self.clone();
+    change(&mut next)?;
+    next.verify()?;
+    next.lossless = true;
+    next.original = None;
+    *self = next;
+    Ok(())
+  }
+
+  /// Verify that the edited AST renders to parseable, idempotent KDL whose
+  /// semantic content is the edited document.
+  fn verify(&self) -> Result<(), ConfigError> {
+    let rendered = self.document.to_string();
+    let reparsed = KdlDocument::parse_v2(&rendered).map_err(|error| {
+      ConfigError::InvalidEdit(format!(
+        "the edit would produce KDL that does not parse: {error}"
+      ))
+    })?;
+    if reparsed.to_string() != rendered {
+      return Err(ConfigError::InvalidEdit(
+        "the edit would produce KDL that does not render idempotently".into(),
+      ));
+    }
+    if !semantic_eq(&self.document, &reparsed) {
+      return Err(ConfigError::InvalidEdit(
+        "the edit would change unrelated document content".into(),
+      ));
+    }
+    Ok(())
+  }
+
   fn apply_one(&mut self, edit: &ConfigEdit) -> Result<(), ConfigError> {
     match edit {
       ConfigEdit::Set { path, value } => self.set(path, value),
@@ -725,6 +1039,14 @@ impl KdlConfigDocument {
     }
     let parent_indent = node_indent(parent);
     let child_indent = format!("{parent_indent}  ");
+    // Properties and children share one mapping namespace in the generic
+    // projection, so an insert must not create a second key with the same
+    // name as an existing property.
+    if parent.entry(*new_key).is_some() {
+      return Err(ConfigError::InvalidEdit(format!(
+        "property `{new_key}` already exists"
+      )));
+    }
     let children = parent.ensure_children();
     if children.get(new_key).is_some() {
       return Err(ConfigError::InvalidEdit(format!(
@@ -835,10 +1157,9 @@ impl KdlConfigDocument {
   /// rejected. The edit is applied to a clone and committed only on success.
   pub fn rename(&mut self, path: &ConfigPath, new_name: &str) -> Result<(), ConfigError> {
     validate_name(new_name)?;
-    let mut next = self.clone();
-    next.rename_in_place(path, new_name)?;
-    *self = next;
-    Ok(())
+    let path = path.clone();
+    let new_name = new_name.to_owned();
+    self.edit(|next| next.rename_in_place(&path, &new_name))
   }
 
   /// Append a named child node to `parent`, transactionally.
@@ -851,10 +1172,9 @@ impl KdlConfigDocument {
     name: &str,
     value: &Value,
   ) -> Result<(), ConfigError> {
-    let mut next = self.clone();
-    next.insert(&parent.clone().then_key(name), value)?;
-    *self = next;
-    Ok(())
+    let path = parent.clone().then_key(name);
+    let value = value.clone();
+    self.edit(|next| next.insert(&path, &value))
   }
 
   fn rename_in_place(&mut self, path: &ConfigPath, new_name: &str) -> Result<(), ConfigError> {
@@ -929,6 +1249,93 @@ impl KdlConfigDocument {
     node.set_name(new_name);
     Ok(())
   }
+
+  fn rename_address_in_place(
+    &mut self,
+    address: &KdlAddress,
+    new_name: &str,
+  ) -> Result<(), ConfigError> {
+    let path = address.to_config_path();
+    if address.nodes().is_empty() {
+      return Err(ConfigError::InvalidEdit(
+        "cannot rename the empty KDL address".into(),
+      ));
+    }
+    if let Some(property) = address.property_name() {
+      let parent = node_at_mut(&mut self.document, address.nodes(), &path)?;
+      if parent.entry(property).is_none() {
+        return Err(ConfigError::NotFound(path.clone()));
+      }
+      if property != new_name && parent.entry(new_name).is_some() {
+        return Err(ConfigError::InvalidEdit(format!(
+          "property `{new_name}` already exists"
+        )));
+      }
+      if property != new_name
+        && parent
+          .children()
+          .and_then(|children| children.get(new_name))
+          .is_some()
+      {
+        return Err(ConfigError::InvalidEdit(format!(
+          "node `{new_name}` already exists"
+        )));
+      }
+      let Some(entry) = parent.entry_mut(property) else {
+        return Err(ConfigError::NotFound(path));
+      };
+      entry.set_name(Some(new_name));
+      return Ok(());
+    }
+    let Some((last, parent_names)) = address.nodes().split_last() else {
+      return Err(ConfigError::InvalidEdit(
+        "cannot rename the empty KDL address".into(),
+      ));
+    };
+    if parent_names.is_empty() {
+      if self.document.get(last.as_str()).is_none() {
+        return Err(ConfigError::NotFound(path));
+      }
+      if last == new_name {
+        return Ok(());
+      }
+      if self.document.get(new_name).is_some() {
+        return Err(ConfigError::InvalidEdit(format!(
+          "node `{new_name}` already exists"
+        )));
+      }
+      let Some(node) = self.document.get_mut(last.as_str()) else {
+        return Err(ConfigError::NotFound(path));
+      };
+      node.set_name(new_name);
+      return Ok(());
+    }
+    let parent = node_at_mut(&mut self.document, parent_names, &path)?;
+    if parent.entry(new_name).is_some() {
+      return Err(ConfigError::InvalidEdit(format!(
+        "property `{new_name}` already exists"
+      )));
+    }
+    let Some(children) = parent.children_mut().as_mut() else {
+      return Err(ConfigError::NotFound(path));
+    };
+    if children.get(last.as_str()).is_none() {
+      return Err(ConfigError::NotFound(path));
+    }
+    if last == new_name {
+      return Ok(());
+    }
+    if children.get(new_name).is_some() {
+      return Err(ConfigError::InvalidEdit(format!(
+        "node `{new_name}` already exists"
+      )));
+    }
+    let Some(node) = children.get_mut(last.as_str()) else {
+      return Err(ConfigError::NotFound(path));
+    };
+    node.set_name(new_name);
+    Ok(())
+  }
 }
 
 /// A file-backed KDL configuration store.
@@ -986,6 +1393,20 @@ impl ConfigStore for KdlConfigStore {
   }
 }
 
+/// A process-unique temporary path next to the target, hidden from normal
+/// directory listings. The counter keeps two threads in one process from
+/// choosing the same name; the process id separates processes.
+fn temporary_path(parent: &Path, name: &str, sequence: u64) -> PathBuf {
+  parent.join(format!(".{name}.tmp-{}-{sequence}", std::process::id()))
+}
+
+static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const TEMPORARY_NAME_ATTEMPTS: u64 = 16;
+
+/// Write `bytes` atomically: create a hidden, process-unique temporary file
+/// next to `path` without truncating an existing one, fsync it, and rename it
+/// over `path`. A failed write or rename removes the temporary file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
   let parent = path
     .parent()
@@ -994,18 +1415,53 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     .file_name()
     .and_then(|name| name.to_str())
     .ok_or_else(|| ConfigError::Io("path has no file name".into()))?;
-  let temporary = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-  {
-    use std::io::Write;
-    let mut file =
-      std::fs::File::create(&temporary).map_err(|error| ConfigError::Io(error.to_string()))?;
-    file
-      .write_all(bytes)
-      .map_err(|error| ConfigError::Io(error.to_string()))?;
-    file
-      .sync_all()
-      .map_err(|error| ConfigError::Io(error.to_string()))?;
+  let mut last_error: Option<std::io::Error> = None;
+  for _ in 0..TEMPORARY_NAME_ATTEMPTS {
+    let sequence = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = temporary_path(parent, name, sequence);
+    let mut file = match OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(&temporary)
+    {
+      Ok(file) => file,
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        last_error = Some(error);
+        continue;
+      }
+      Err(error) => return Err(ConfigError::Io(error.to_string())),
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+      let _ = std::fs::remove_file(&temporary);
+      return Err(ConfigError::Io(error.to_string()));
+    }
+    return Ok(());
   }
-  std::fs::rename(&temporary, path).map_err(|error| ConfigError::Io(error.to_string()))?;
-  Ok(())
+  Err(ConfigError::Io(last_error.map_or_else(
+    || "could not create a temporary file".to_owned(),
+    |error| error.to_string(),
+  )))
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use super::temporary_path;
+
+  #[test]
+  fn temporary_paths_are_hidden_and_unique() {
+    let first = temporary_path(Path::new("/tmp"), "demo.kdl", 0);
+    let second = temporary_path(Path::new("/tmp"), "demo.kdl", 1);
+    assert_ne!(first, second);
+    let name = first
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default();
+    assert!(name.starts_with(".demo.kdl.tmp-"), "{name}");
+    assert!(name.contains(&std::process::id().to_string()), "{name}");
+  }
 }

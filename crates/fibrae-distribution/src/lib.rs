@@ -270,10 +270,10 @@ pub enum DistributionError {
   NotInstalled(String),
   /// The package is current and cannot be removed.
   ///
-  /// Reserved for callers that enforce a current-version guard; the manager
-  /// maps this variant to its own reverse-dependency error and never emits it.
   /// The package store does not track activation or the selected current
-  /// version, and [`PackageStore::remove`] performs no current-version guard.
+  /// version, and [`PackageStore::remove`] performs no current-version guard;
+  /// the manager enforces that guard before calling removal and maps this
+  /// variant to its own `current_package` error if a caller supplies it.
   CurrentPackage(String),
   /// A filesystem operation failed.
   Io(String),
@@ -1228,12 +1228,29 @@ impl ResolutionError {
 
 /// Resolve one selected version per artifact ID from manifests.
 ///
-/// Installed/current versions are preferred when they satisfy constraints;
-/// otherwise the highest satisfying version is chosen. Sources have no
-/// privilege. The result is topologically ordered with dependencies first.
+/// The highest satisfying version is chosen. Sources have no privilege. Use
+/// [`resolve_preferring`] to keep an installed selection stable. The result is
+/// topologically ordered with dependencies first.
 pub fn resolve(
   roots: &[Dependency],
   candidates: &[Manifest],
+) -> Result<Vec<Manifest>, ResolutionError> {
+  resolve_preferring(roots, candidates, &[])
+}
+
+/// Resolve like [`resolve`], preferring a matching manifest from `preferred`
+/// (normally the installed packages) when one satisfies a requirement.
+///
+/// Preferred order is significant: the first satisfying manifest wins, so
+/// callers can pass the current selection before other installed versions.
+/// Preferred manifests need not be repeated in `candidates`; identical
+/// duplicates are collapsed, while differing manifests for the same ID and
+/// version still report an ambiguity. This keeps installed selections stable
+/// while still refusing to silently choose between two sources that disagree.
+pub fn resolve_preferring(
+  roots: &[Dependency],
+  candidates: &[Manifest],
+  preferred: &[Manifest],
 ) -> Result<Vec<Manifest>, ResolutionError> {
   let root_ids: BTreeSet<String> = roots.iter().map(|root| root.id.clone()).collect();
   let mut selected: BTreeMap<String, Manifest> = BTreeMap::new();
@@ -1253,14 +1270,42 @@ pub fn resolve(
       }
       continue;
     }
-    let matching: Vec<&Manifest> = candidates
+    let mut matching: Vec<&Manifest> = candidates
       .iter()
       .filter(|manifest| manifest.id == dependency.id && requirement.matches(&manifest.version))
       .collect();
-    let Some(chosen) = matching
+    for manifest in preferred {
+      if manifest.id == dependency.id
+        && requirement.matches(&manifest.version)
+        && !matching.contains(&manifest)
+      {
+        matching.push(manifest);
+      }
+    }
+    // Identical manifests from several sources describe the same content and
+    // are not an ambiguity. Differing manifests for the same ID and version
+    // remain distinct entries and are reported below.
+    let mut unique: Vec<&Manifest> = Vec::with_capacity(matching.len());
+    for manifest in matching {
+      if !unique.contains(&manifest) {
+        unique.push(manifest);
+      }
+    }
+    let matching = unique;
+    let chosen = preferred
       .iter()
-      .max_by(|left, right| left.version.cmp(&right.version))
-    else {
+      .find(|manifest| {
+        manifest.id == dependency.id
+          && requirement.matches(&manifest.version)
+          && matching.contains(manifest)
+      })
+      .or_else(|| {
+        matching
+          .iter()
+          .max_by(|left, right| left.version.cmp(&right.version))
+          .copied()
+      });
+    let Some(chosen) = chosen else {
       return Err(ResolutionError::Missing {
         id: dependency.id.clone(),
         requirement: dependency.requirement.clone(),

@@ -1,0 +1,2 @@
+# Keep fixture bytes exact: CRLF and no-trailing-newline fixtures must not be normalized.
+* -text

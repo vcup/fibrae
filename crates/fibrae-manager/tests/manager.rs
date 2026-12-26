@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use fibrae_abi::{AbiDescriptor, ArtifactId};
 use fibrae_artifacts::{ArtifactHost, ArtifactState, TrustPolicy as HostTrustPolicy};
-use fibrae_config::{ConfigBinding, ConfigEdit, ConfigPath, ConfigStore, Value};
+use fibrae_config::{
+  ConfigBinding, ConfigDocument, ConfigEdit, ConfigError, ConfigPath, ConfigStore, Origin, Value,
+};
 use fibrae_distribution::{
   Dependency, Manifest, Metadata, PackageSource, Payload, Sources, TrustPolicy, digest_bytes,
   generate_signing_key, read_local_package, sign_manifest, trusted_key_from_pkcs8,
@@ -684,10 +686,7 @@ fn configuration_edits_go_through_the_generic_store() {
   )
   .expect("config");
   let read = manager.read_config("demo").expect("read");
-  assert_eq!(
-    read.get(&ConfigPath::key("token")),
-    Ok(&Value::String("<redacted>".into()))
-  );
+  assert_eq!(read.get(&ConfigPath::key("token")), Ok(&Value::Redacted));
   let edited = manager
     .write_config(
       "demo",
@@ -704,6 +703,259 @@ fn configuration_edits_go_through_the_generic_store() {
   let saved = fs::read_to_string(config_dir.join("demo.kdl")).expect("saved");
   assert!(saved.contains("// user comment"), "{saved}");
   assert!(saved.contains("port 9090"), "{saved}");
+}
+
+/// A format-neutral store used to prove the manager knows no syntax. It keeps
+/// one mapping per owner in memory and records saves so tests can assert on
+/// side effects.
+#[derive(Default)]
+struct FakeStore {
+  documents: Mutex<std::collections::BTreeMap<String, Value>>,
+  saves: Mutex<Vec<String>>,
+}
+
+struct FakeDocument {
+  value: Value,
+}
+
+impl ConfigDocument for FakeDocument {
+  fn read(&self, path: &ConfigPath) -> Result<Value, ConfigError> {
+    self.value.get(path).cloned()
+  }
+
+  fn origin(&self, _path: &ConfigPath) -> Option<Origin> {
+    None
+  }
+
+  fn apply(&mut self, edits: &[ConfigEdit]) -> Result<(), ConfigError> {
+    self.value = fibrae_config::apply_edits(&self.value, edits)?;
+    Ok(())
+  }
+
+  fn render(&self) -> String {
+    format!("{:?}", self.value)
+  }
+}
+
+impl ConfigStore for FakeStore {
+  fn open(&self, binding: &ConfigBinding) -> Result<Box<dyn ConfigDocument>, ConfigError> {
+    let value = self
+      .documents
+      .lock()
+      .expect("documents")
+      .get(&binding.owner)
+      .cloned()
+      .unwrap_or_else(|| Value::mapping(fibrae_config::Mapping::new()));
+    Ok(Box::new(FakeDocument { value }))
+  }
+
+  fn save(
+    &self,
+    binding: &ConfigBinding,
+    document: &dyn ConfigDocument,
+  ) -> Result<(), ConfigError> {
+    let value = document.read(&ConfigPath::empty())?;
+    self
+      .documents
+      .lock()
+      .expect("documents")
+      .insert(binding.owner.clone(), value);
+    self
+      .saves
+      .lock()
+      .expect("saves")
+      .push(binding.owner.clone());
+    Ok(())
+  }
+}
+
+fn config_schema() -> fibrae_config::Schema {
+  fibrae_config::Schema::Mapping {
+    fields: vec![
+      fibrae_config::Field::new(
+        "port",
+        fibrae_config::Schema::Integer {
+          min: Some(1),
+          max: Some(65535),
+        },
+      )
+      .required(),
+      fibrae_config::Field::new(
+        "token",
+        fibrae_config::Schema::String {
+          min_len: None,
+          max_len: None,
+        },
+      )
+      .secret(),
+    ],
+    additional: fibrae_config::AdditionalFields::Deny,
+  }
+}
+
+#[test]
+fn configuration_plans_are_side_effect_free_and_execute_through_the_store() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  manifest.config = Some(config_schema());
+  write_package(&package_dir, &mut manifest, &key);
+  let store = Arc::new(FakeStore::default());
+  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::default()));
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: Arc::clone(&host),
+    trust: TrustPolicy::signed(vec![trusted_key_from_pkcs8(&key, None).expect("trusted")]),
+    sources: Sources {
+      directories: vec![package_dir],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::new(TestLifecycle { host }),
+    config: Some(Arc::clone(&store) as Arc<dyn ConfigStore>),
+    events: None,
+  })
+  .expect("manager");
+  let plan = manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: Some("1.0.0".into()),
+    })
+    .expect("install plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let edits = [
+    ConfigEdit::set(ConfigPath::key("port"), Value::Integer(8080)),
+    ConfigEdit::set(
+      ConfigPath::key("token"),
+      Value::String("super-secret".into()),
+    ),
+  ];
+  let plan = manager
+    .plan(Request::Configure {
+      id: "demo".into(),
+      edits: edits.to_vec(),
+    })
+    .expect("configure plan");
+  assert!(plan.confirmations.is_empty());
+  assert!(plan.packages.is_empty());
+  assert_eq!(
+    plan.steps,
+    vec![Step::Configure {
+      id: "demo".into(),
+      edits: edits.to_vec(),
+    }]
+  );
+  let json = serde_json::to_value(&plan).expect("plan json");
+  assert_eq!(json["request"]["operation"], "configure");
+  assert_eq!(json["steps"][0]["step"], "configure");
+  assert_eq!(json["request"]["edits"][0]["edit"], "set");
+  // Planning opened the document and validated the edits, but did not save.
+  assert!(store.saves.lock().expect("saves").is_empty());
+  assert!(
+    store
+      .documents
+      .lock()
+      .expect("documents")
+      .get("demo")
+      .is_none()
+  );
+  let plan_json = serde_json::to_string(&plan).expect("plan text");
+  let decoded: fibrae_manager::Plan = serde_json::from_str(&plan_json).expect("plan decode");
+  assert_eq!(decoded.id, plan.id);
+  assert_eq!(decoded.revision, plan.revision);
+  assert_eq!(decoded.request, plan.request);
+  assert_eq!(decoded.steps, plan.steps);
+  let result = manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("configure");
+  assert_eq!(result.events.len(), 1);
+  assert_eq!(result.events[0].code, "configured");
+  assert_eq!(result.history.len(), 1);
+  assert_eq!(result.history[0].operation, "configure");
+  assert_eq!(
+    store.documents.lock().expect("documents").get("demo"),
+    Some(&Value::mapping(fibrae_config::Mapping::from_pairs([
+      ("port", Value::Integer(8080)),
+      ("token", Value::String("super-secret".into())),
+    ])))
+  );
+  // No secret value appears in an event, history, or journal.
+  let serialized = serde_json::to_string(&result).expect("result json");
+  assert!(!serialized.contains("super-secret"), "{serialized}");
+  assert!(!serialized.contains("8080"), "{serialized}");
+  let history = serde_json::to_string(&manager.history()).expect("history json");
+  assert!(!history.contains("super-secret"), "{history}");
+  // The read path still returns a redacted scalar.
+  let read = manager.read_config("demo").expect("read");
+  assert_eq!(read.get(&ConfigPath::key("token")), Ok(&Value::Redacted));
+}
+
+#[test]
+fn invalid_configuration_plans_do_not_save() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  manifest.config = Some(config_schema());
+  write_package(&package_dir, &mut manifest, &key);
+  let store = Arc::new(FakeStore::default());
+  store.documents.lock().expect("documents").insert(
+    "demo".into(),
+    Value::mapping(fibrae_config::Mapping::from_pairs([
+      ("port", Value::Integer(8080)),
+      ("token", Value::String("super-secret".into())),
+    ])),
+  );
+  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::default()));
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: Arc::clone(&host),
+    trust: TrustPolicy::signed(vec![trusted_key_from_pkcs8(&key, None).expect("trusted")]),
+    sources: Sources {
+      directories: vec![package_dir],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::new(TestLifecycle { host }),
+    config: Some(Arc::clone(&store) as Arc<dyn ConfigStore>),
+    events: None,
+  })
+  .expect("manager");
+  let plan = manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: Some("1.0.0".into()),
+    })
+    .expect("install plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let error = manager
+    .plan(Request::Configure {
+      id: "demo".into(),
+      edits: vec![ConfigEdit::set(
+        ConfigPath::key("port"),
+        Value::Integer(70000),
+      )],
+    })
+    .expect_err("out of range");
+  assert_eq!(error.code(), "config");
+  assert!(error.to_string().contains("port"), "{error}");
+  assert!(!error.to_string().contains("super-secret"), "{error}");
+  assert!(store.saves.lock().expect("saves").is_empty());
+  // The document is unchanged.
+  assert_eq!(
+    store
+      .documents
+      .lock()
+      .expect("documents")
+      .get("demo")
+      .and_then(|value| value.get(&ConfigPath::key("port")).ok()),
+    Some(&Value::Integer(8080))
+  );
 }
 
 #[test]
@@ -1754,10 +2006,7 @@ fn invalid_configuration_edits_leave_the_file_unchanged_and_redact_diagnostics()
   assert!(!error.to_string().contains("super-secret"), "{error}");
   assert_eq!(fs::read_to_string(&path).expect("config"), original);
   let read = manager.read_config("demo").expect("read");
-  assert_eq!(
-    read.get(&ConfigPath::key("token")),
-    Ok(&Value::String("<redacted>".into()))
-  );
+  assert_eq!(read.get(&ConfigPath::key("token")), Ok(&Value::Redacted));
   // History never contains configuration values.
   let history = serde_json::to_string(&manager.history()).expect("history json");
   assert!(!history.contains("super-secret"), "{history}");
@@ -1774,4 +2023,810 @@ fn invalid_configuration_edits_leave_the_file_unchanged_and_redact_diagnostics()
   let saved = fs::read_to_string(&path).expect("saved");
   assert!(saved.contains("# keep this comment"), "{saved}");
   assert!(saved.contains("port: 9090"), "{saved}");
+}
+
+#[test]
+fn list_is_an_alias_for_snapshot() {
+  let harness = harness();
+  assert!(harness.manager.list().expect("list").is_empty());
+  let plan = harness
+    .manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan");
+  harness
+    .manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  assert_eq!(
+    serde_json::to_value(harness.manager.list().expect("list")).expect("json"),
+    serde_json::to_value(harness.manager.snapshot().expect("snapshot")).expect("json")
+  );
+}
+
+#[test]
+fn state_writes_keep_the_previous_generation_as_a_backup() {
+  let harness = harness();
+  let plan = harness
+    .manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan");
+  harness
+    .manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let state_root = harness.directory.path().join("state");
+  let after_first = fs::read(state_root.join("state.json")).expect("state");
+  // A second write moves the previous generation into the backup.
+  let plan = harness
+    .manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan activate");
+  harness
+    .manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate");
+  assert_eq!(
+    fs::read(state_root.join("state.json.bak")).expect("backup"),
+    after_first
+  );
+  let current: serde_json::Value =
+    serde_json::from_slice(&fs::read(state_root.join("state.json")).expect("state"))
+      .expect("state json");
+  let backup: serde_json::Value =
+    serde_json::from_slice(&fs::read(state_root.join("state.json.bak")).expect("backup"))
+      .expect("backup json");
+  assert_eq!(backup["revision"], 1);
+  assert_eq!(current["revision"], 2);
+}
+
+#[test]
+fn a_damaged_state_file_with_a_backup_requires_operator_recovery() {
+  let harness = harness();
+  let plan = harness
+    .manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan");
+  harness
+    .manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  drop(harness.manager);
+  let state_root = harness.directory.path().join("state");
+  // The second operation creates a backup; the test then damages the current
+  // file and reopens without a config store.
+  let manager = open_manager(
+    harness.directory.path(),
+    &harness.key,
+    Vec::new(),
+    "state",
+    None,
+  );
+  let plan = manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan activate");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate");
+  drop(manager);
+  fs::write(state_root.join("state.json"), b"not json").expect("damage");
+  let error = Manager::open(ManagerConfig {
+    root: state_root.clone(),
+    host: Arc::clone(&harness.host),
+    trust: TrustPolicy::signed(vec![
+      trusted_key_from_pkcs8(&harness.key, None).expect("trusted"),
+    ]),
+    sources: Sources::new(),
+    lifecycle: Arc::new(TestLifecycle {
+      host: Arc::clone(&harness.host),
+    }),
+    config: None,
+    events: None,
+  })
+  .err()
+  .expect("recovery required");
+  assert_eq!(error.code(), "recovery_required");
+  assert!(error.to_string().contains("state.json.bak"), "{error}");
+  // The backup itself still parses; restoring it is a manual operator step.
+  let backup: serde_json::Value =
+    serde_json::from_slice(&fs::read(state_root.join("state.json.bak")).expect("backup"))
+      .expect("backup json");
+  assert!(backup["revision"].as_u64().is_some());
+}
+
+#[test]
+fn a_corrupt_journal_requires_recovery_instead_of_being_discarded() {
+  let harness = harness();
+  drop(harness.manager);
+  let state_root = harness.directory.path().join("state");
+  fs::create_dir_all(&state_root).expect("state dir");
+  fs::write(state_root.join("journal.json"), b"not json").expect("journal");
+  let error = Manager::open(ManagerConfig {
+    root: state_root,
+    host: Arc::clone(&harness.host),
+    trust: TrustPolicy::signed(vec![
+      trusted_key_from_pkcs8(&harness.key, None).expect("trusted"),
+    ]),
+    sources: Sources::new(),
+    lifecycle: Arc::new(TestLifecycle {
+      host: Arc::clone(&harness.host),
+    }),
+    config: None,
+    events: None,
+  })
+  .err()
+  .expect("recovery required");
+  assert_eq!(error.code(), "recovery_required");
+  assert!(error.to_string().contains("journal"), "{error}");
+}
+
+#[test]
+fn a_cascade_removes_transitive_dependents_leaves_first() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let a_dir = directory.path().join("available").join("a");
+  let b_dir = directory.path().join("available").join("b");
+  let c_dir = directory.path().join("available").join("c");
+  let mut a = manifest("a", "1.0.0");
+  a.dependencies = vec![Dependency {
+    id: "b".into(),
+    requirement: "^1".into(),
+  }];
+  let mut b = manifest("b", "1.0.0");
+  b.dependencies = vec![Dependency {
+    id: "c".into(),
+    requirement: "^1".into(),
+  }];
+  let mut c = manifest("c", "1.0.0");
+  write_package(&a_dir, &mut a, &key);
+  write_package(&b_dir, &mut b, &key);
+  write_package(&c_dir, &mut c, &key);
+  let manager = open_manager(
+    directory.path(),
+    &key,
+    vec![a_dir, b_dir, c_dir],
+    "state",
+    None,
+  );
+  let plan = manager
+    .plan(Request::Install {
+      id: "a".into(),
+      version: None,
+    })
+    .expect("plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let error = manager
+    .plan(Request::Uninstall {
+      id: "c".into(),
+      cascade: false,
+    })
+    .expect_err("transitive reverse dependents");
+  assert_eq!(error.code(), "reverse_dependency");
+  let message = error.to_string();
+  assert!(message.contains("a"), "{message}");
+  assert!(message.contains("b"), "{message}");
+  let plan = manager
+    .plan(Request::Uninstall {
+      id: "c".into(),
+      cascade: true,
+    })
+    .expect("cascade plan");
+  let removed: Vec<&str> = plan
+    .steps
+    .iter()
+    .filter_map(|step| match step {
+      Step::Remove { id, .. } => Some(id.as_str()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(removed, ["a", "b", "c"]);
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("cascade");
+  assert!(manager.installed().expect("installed").is_empty());
+}
+
+#[test]
+fn activation_installs_a_missing_dependency_from_a_source() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let base_dir = directory.path().join("available").join("base");
+  let root_dir = directory.path().join("available").join("root");
+  let mut base = manifest("base", "1.0.0");
+  write_package(&base_dir, &mut base, &key);
+  let mut root = manifest("root", "1.0.0");
+  root.dependencies = vec![Dependency {
+    id: "base".into(),
+    requirement: "^1".into(),
+  }];
+  write_package(&root_dir, &mut root, &key);
+  let manager = open_manager(directory.path(), &key, vec![base_dir], "state", None);
+  // Install the root directly so its dependency is not yet installed; the
+  // source still offers it and activation must be able to fetch it.
+  install_directly(&manager, &root_dir, &key);
+  let plan = manager
+    .plan(Request::Activate {
+      id: "root".into(),
+      version: Some("1.0.0".into()),
+    })
+    .expect("activate plan");
+  assert!(
+    plan.steps.iter().any(|step| matches!(
+      step,
+      Step::Install { id, .. } if id == "base"
+    )),
+    "{plan:?}"
+  );
+  let activated: Vec<&str> = plan
+    .steps
+    .iter()
+    .filter_map(|step| match step {
+      Step::Activate { id, .. } => Some(id.as_str()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(activated, ["base", "root"]);
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate with dependency");
+  let view = manager.inspect("root").expect("view");
+  assert!(view.active);
+  assert!(manager.inspect("base").expect("base view").active);
+}
+
+#[test]
+fn activation_prefers_an_installed_dependency_over_a_higher_source_version() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let base_dir = directory.path().join("available").join("base");
+  let root_dir = directory.path().join("available").join("root");
+  let mut base = manifest("base", "1.0.0");
+  write_package(&base_dir, &mut base, &key);
+  let mut root = manifest("root", "1.0.0");
+  root.dependencies = vec![Dependency {
+    id: "base".into(),
+    requirement: "^1".into(),
+  }];
+  write_package(&root_dir, &mut root, &key);
+  let manager = open_manager(
+    directory.path(),
+    &key,
+    vec![base_dir.clone()],
+    "state",
+    None,
+  );
+  install_directly(&manager, &base_dir, &key);
+  install_directly(&manager, &root_dir, &key);
+  // A newer satisfying base appears in the source after installation.
+  let newer_dir = directory.path().join("available").join("base2");
+  let mut newer = manifest("base", "1.4.0");
+  write_package(&newer_dir, &mut newer, &key);
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: manager.host().clone(),
+    trust: TrustPolicy::signed(vec![trusted_key_from_pkcs8(&key, None).expect("trusted")]),
+    sources: Sources {
+      directories: vec![base_dir, newer_dir],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::new(TestLifecycle {
+      host: manager.host().clone(),
+    }),
+    config: None,
+    events: None,
+  })
+  .expect("manager");
+  let plan = manager
+    .plan(Request::Activate {
+      id: "root".into(),
+      version: Some("1.0.0".into()),
+    })
+    .expect("activate plan");
+  assert!(
+    !plan.steps.iter().any(|step| matches!(
+      step,
+      Step::Install { id, .. } if id == "base"
+    )),
+    "{plan:?}"
+  );
+  assert!(
+    plan.steps.iter().any(|step| matches!(
+      step,
+      Step::Activate { id, version } if id == "base" && version == "1.0.0"
+    )),
+    "{plan:?}"
+  );
+}
+
+#[test]
+fn an_interrupted_activation_journal_restores_the_previous_pointer() {
+  let harness = harness();
+  let second_dir = harness.directory.path().join("available").join("demo2");
+  let mut second = manifest("demo", "2.0.0");
+  write_package(&second_dir, &mut second, &harness.key);
+  let manager = Manager::open(ManagerConfig {
+    root: harness.directory.path().join("state-activation"),
+    host: Arc::clone(&harness.host),
+    trust: TrustPolicy::signed(vec![
+      trusted_key_from_pkcs8(&harness.key, None).expect("trusted"),
+    ]),
+    sources: Sources {
+      directories: vec![harness.package_dir.clone(), second_dir],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::new(TestLifecycle {
+      host: Arc::clone(&harness.host),
+    }),
+    config: None,
+    events: None,
+  })
+  .expect("manager");
+  for version in ["1.0.0", "2.0.0"] {
+    let plan = manager
+      .plan(Request::Install {
+        id: "demo".into(),
+        version: Some(version.into()),
+      })
+      .expect("install plan");
+    manager
+      .execute(&plan, Some(&Approval::grant(&plan)))
+      .expect("install");
+  }
+  let plan = manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: Some("1.0.0".into()),
+    })
+    .expect("activate plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate 1");
+  let state_root = harness.directory.path().join("state-activation");
+  let previous = fs::read_to_string(state_root.join("state.json")).expect("state");
+  // Simulate an activation of 2.0.0 that wrote state and then died before
+  // removing the journal.
+  let plan = manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: Some("2.0.0".into()),
+    })
+    .expect("activate plan 2");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate 2");
+  let current: serde_json::Value =
+    serde_json::from_str(&fs::read_to_string(state_root.join("state.json")).expect("state"))
+      .expect("state json");
+  assert_eq!(current["current"]["demo"], "2.0.0");
+  fs::write(
+    state_root.join("journal.json"),
+    serde_json::json!({
+      "previous": serde_json::from_str::<serde_json::Value>(&previous).expect("previous json"),
+      "request": {"operation": "activate", "id": "demo", "version": "2.0.0"}
+    })
+    .to_string(),
+  )
+  .expect("journal");
+  drop(manager);
+  let recovered = Manager::open(ManagerConfig {
+    root: state_root.clone(),
+    host: Arc::clone(&harness.host),
+    trust: TrustPolicy::signed(vec![
+      trusted_key_from_pkcs8(&harness.key, None).expect("trusted"),
+    ]),
+    sources: Sources::new(),
+    lifecycle: Arc::new(TestLifecycle {
+      host: Arc::clone(&harness.host),
+    }),
+    config: None,
+    events: None,
+  })
+  .expect("recover");
+  let view = recovered.inspect("demo").expect("view");
+  assert_eq!(view.current.as_deref(), Some("1.0.0"));
+  assert!(!view.active, "runtime activation is not persisted");
+  // The new package stays installed for retry.
+  assert!(view.installed.contains(&"2.0.0".to_owned()));
+  assert!(
+    recovered
+      .history()
+      .iter()
+      .any(|entry| entry.operation == "recover")
+  );
+}
+
+#[test]
+fn a_failed_rollback_activation_keeps_the_current_version_active() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let first_dir = directory.path().join("available").join("demo1");
+  let mut first = manifest("demo", "1.0.0");
+  write_package(&first_dir, &mut first, &key);
+  let second_dir = directory.path().join("available").join("demo2");
+  let mut second = manifest("demo", "2.0.0");
+  write_package(&second_dir, &mut second, &key);
+  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::default()));
+  let lifecycle = Arc::new(SwitchableLifecycle {
+    host: Arc::clone(&host),
+    fail: AtomicBool::new(false),
+  });
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: Arc::clone(&host),
+    trust: TrustPolicy::signed(vec![trusted_key_from_pkcs8(&key, None).expect("trusted")]),
+    sources: Sources {
+      directories: vec![first_dir, second_dir],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::clone(&lifecycle) as Arc<dyn PluginLifecycle>,
+    config: None,
+    events: None,
+  })
+  .expect("manager");
+  for version in ["1.0.0", "2.0.0"] {
+    let plan = manager
+      .plan(Request::Install {
+        id: "demo".into(),
+        version: Some(version.into()),
+      })
+      .expect("install plan");
+    manager
+      .execute(&plan, Some(&Approval::grant(&plan)))
+      .expect("install");
+  }
+  let plan = manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: Some("1.0.0".into()),
+    })
+    .expect("activate 1");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate 1");
+  let plan = manager
+    .plan(Request::Update { id: "demo".into() })
+    .expect("update");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("update");
+  let before = manager.inspect("demo").expect("view");
+  assert_eq!(before.current.as_deref(), Some("2.0.0"));
+  lifecycle.fail.store(true, Ordering::SeqCst);
+  let plan = manager
+    .plan(Request::Rollback { id: "demo".into() })
+    .expect("rollback plan");
+  let error = manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect_err("rollback fails");
+  assert_eq!(error.code(), "lifecycle");
+  let view = manager.inspect("demo").expect("view");
+  assert!(view.active);
+  assert_eq!(view.current.as_deref(), Some("2.0.0"));
+  assert_eq!(view.previous.as_deref(), Some("1.0.0"));
+  assert_eq!(view.generation, before.generation);
+  let artifact_id = ArtifactId::new("demo".to_owned()).expect("artifact id");
+  assert_eq!(
+    host.published(&artifact_id),
+    Some(fibrae_artifacts::ArtifactGeneration::from_u64(
+      before.generation.expect("generation")
+    ))
+  );
+}
+
+#[test]
+fn a_crafted_plan_cannot_remove_the_active_version() {
+  let harness = harness();
+  let plan = harness
+    .manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan");
+  harness
+    .manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let plan = harness
+    .manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("activate plan");
+  harness
+    .manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("activate");
+  let crafted = fibrae_manager::Plan {
+    id: "crafted".into(),
+    revision: harness.manager.revision(),
+    request: Request::Uninstall {
+      id: "demo".into(),
+      cascade: false,
+    },
+    steps: vec![Step::Remove {
+      id: "demo".into(),
+      version: "1.0.0".into(),
+    }],
+    packages: Vec::new(),
+    confirmations: vec![Confirmation::RemovePackage],
+    warnings: Vec::new(),
+  };
+  let error = harness
+    .manager
+    .execute(&crafted, Some(&Approval::grant(&crafted)))
+    .expect_err("active removal");
+  assert_eq!(error.code(), "current_package");
+  let view = harness.manager.inspect("demo").expect("view");
+  assert!(view.active);
+  assert!(view.installed.contains(&"1.0.0".to_owned()));
+}
+
+#[test]
+fn a_cascade_handles_dependents_with_diamond_shapes() {
+  // d depends on b and c; b and c both depend on a. Removing a with cascade
+  // must remove d first, then b and c, then a.
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let mut dirs = Vec::new();
+  let mut a = manifest("a", "1.0.0");
+  write_package(&directory.path().join("available").join("a"), &mut a, &key);
+  dirs.push(directory.path().join("available").join("a"));
+  for (id, dependency) in [("b", "a"), ("c", "a")] {
+    let mut package = manifest(id, "1.0.0");
+    package.dependencies = vec![Dependency {
+      id: dependency.into(),
+      requirement: "^1".into(),
+    }];
+    let dir = directory.path().join("available").join(id);
+    write_package(&dir, &mut package, &key);
+    dirs.push(dir);
+  }
+  let mut d = manifest("d", "1.0.0");
+  d.dependencies = vec![
+    Dependency {
+      id: "b".into(),
+      requirement: "^1".into(),
+    },
+    Dependency {
+      id: "c".into(),
+      requirement: "^1".into(),
+    },
+  ];
+  let d_dir = directory.path().join("available").join("d");
+  write_package(&d_dir, &mut d, &key);
+  dirs.push(d_dir);
+  let manager = open_manager(directory.path(), &key, dirs, "state", None);
+  let plan = manager
+    .plan(Request::Install {
+      id: "d".into(),
+      version: None,
+    })
+    .expect("install plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let plan = manager
+    .plan(Request::Uninstall {
+      id: "a".into(),
+      cascade: true,
+    })
+    .expect("cascade plan");
+  let removed: Vec<&str> = plan
+    .steps
+    .iter()
+    .filter_map(|step| match step {
+      Step::Remove { id, .. } => Some(id.as_str()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(removed, ["d", "b", "c", "a"]);
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("cascade");
+  assert!(manager.installed().expect("installed").is_empty());
+}
+
+#[test]
+fn concurrent_installs_from_two_managers_leave_one_consistent_package() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  write_package(&package_dir, &mut manifest, &key);
+  let first = open_manager(
+    directory.path(),
+    &key,
+    vec![package_dir.clone()],
+    "state",
+    None,
+  );
+  let second = open_manager(directory.path(), &key, vec![package_dir], "state", None);
+  let first_plan = first
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("first plan");
+  let second_plan = second
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("second plan");
+  let (first_result, second_result) = std::thread::scope(|scope| {
+    let first = scope.spawn(|| first.execute(&first_plan, Some(&Approval::grant(&first_plan))));
+    let second = scope.spawn(|| second.execute(&second_plan, Some(&Approval::grant(&second_plan))));
+    (
+      first.join().expect("first thread"),
+      second.join().expect("second thread"),
+    )
+  });
+  // One install wins. The other either observes the lock or the stale
+  // revision, and never leaves a second record or a partial state file.
+  let succeeded = [first_result.is_ok(), second_result.is_ok()]
+    .into_iter()
+    .filter(|ok| *ok)
+    .count();
+  assert_eq!(succeeded, 1, "{first_result:?} {second_result:?}");
+  let loser = if let Err(error) = first_result {
+    error
+  } else {
+    second_result.expect_err("the other install fails")
+  };
+  assert!(
+    matches!(loser.code(), "busy" | "stale_plan"),
+    "{}",
+    loser.code()
+  );
+  assert_eq!(first.installed().expect("installed").len(), 1);
+  let state: serde_json::Value =
+    serde_json::from_slice(&fs::read(directory.path().join("state/state.json")).expect("state"))
+      .expect("state json");
+  assert_eq!(state["history"].as_array().expect("history").len(), 1);
+}
+
+#[test]
+fn activation_is_refused_when_the_lifecycle_holds_no_lease() {
+  struct NoLeaseLifecycle;
+  impl PluginLifecycle for NoLeaseLifecycle {
+    fn activate(&self, _request: ActivationRequest) -> Result<Box<dyn ActivePlugin>, ManagerError> {
+      Ok(Box::new(NoLeaseActive))
+    }
+  }
+  struct NoLeaseActive;
+  impl ActivePlugin for NoLeaseActive {
+    fn deactivate(self: Box<Self>) -> Result<(), ManagerError> {
+      Ok(())
+    }
+  }
+  let harness = harness();
+  let manager = Manager::open(ManagerConfig {
+    root: harness.directory.path().join("state-no-lease"),
+    host: Arc::clone(&harness.host),
+    trust: TrustPolicy::signed(vec![
+      trusted_key_from_pkcs8(&harness.key, None).expect("trusted"),
+    ]),
+    sources: Sources {
+      directories: vec![harness.package_dir.clone()],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::new(NoLeaseLifecycle),
+    config: None,
+    events: None,
+  })
+  .expect("manager");
+  let plan = manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  let plan = manager
+    .plan(Request::Activate {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("activate plan");
+  let error = manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect_err("no lease");
+  assert_eq!(error.code(), "lifecycle");
+  assert!(error.to_string().contains("lease"), "{error}");
+  let view = manager.inspect("demo").expect("view");
+  assert!(!view.active);
+  assert_eq!(view.current, None);
+  // The failed generation was retired and is not published; the host keeps
+  // the record for audit but exposes no active generation.
+  let artifact_id = ArtifactId::new("demo".to_owned()).expect("artifact id");
+  assert_eq!(harness.host.published(&artifact_id), None);
+  let generations = harness.host.generations(&artifact_id);
+  assert_eq!(generations.len(), 1);
+  assert_eq!(generations[0].1, ArtifactState::Retired);
+  assert_eq!(generations[0].2, 0);
+}
+
+#[test]
+fn a_configuration_journal_never_persists_edit_values() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  manifest.config = Some(config_schema());
+  write_package(&package_dir, &mut manifest, &key);
+  let store = Arc::new(FakeStore::default());
+  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::default()));
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: Arc::clone(&host),
+    trust: TrustPolicy::signed(vec![trusted_key_from_pkcs8(&key, None).expect("trusted")]),
+    sources: Sources {
+      directories: vec![package_dir],
+      registries: Vec::new(),
+      fetcher: None,
+    },
+    lifecycle: Arc::new(TestLifecycle { host }),
+    config: Some(store as Arc<dyn ConfigStore>),
+    events: None,
+  })
+  .expect("manager");
+  let plan = manager
+    .plan(Request::Install {
+      id: "demo".into(),
+      version: None,
+    })
+    .expect("plan");
+  manager
+    .execute(&plan, Some(&Approval::grant(&plan)))
+    .expect("install");
+  manager
+    .write_config(
+      "demo",
+      &[
+        ConfigEdit::set(ConfigPath::key("port"), Value::Integer(8080)),
+        ConfigEdit::set(
+          ConfigPath::key("token"),
+          Value::String("journal-secret".into()),
+        ),
+      ],
+    )
+    .expect("write");
+  // The journal is removed after a successful write and never contained the
+  // secret while it existed.
+  assert!(!directory.path().join("state/journal.json").exists());
+  let state = fs::read_to_string(directory.path().join("state/state.json")).expect("state");
+  assert!(!state.contains("journal-secret"), "{state}");
+  // A failed configuration plan leaves no journal behind.
+  let _ = manager.plan(Request::Configure {
+    id: "demo".into(),
+    edits: vec![ConfigEdit::set(
+      ConfigPath::key("port"),
+      Value::Integer(70000),
+    )],
+  });
+  assert!(!directory.path().join("state/journal.json").exists());
 }

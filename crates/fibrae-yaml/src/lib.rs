@@ -1,18 +1,39 @@
-//! Lossless YAML 1.2 configuration documents, streams, and file stores.
+//! Lossless YAML 1.2.2 configuration documents, streams, and file stores.
 //!
-//! The adapter uses `oneyaml` for one parser behind typed reads and
-//! format-preserving edits. Unedited documents render byte-identically.
+//! The adapter uses `oneyaml` 1.4 for one parser behind typed reads and
+//! format-preserving edits, with the YAML 1.2.2 Core schema by default.
+//! YAML 1.1 behaviours are off: `yes`/`no`/`on`/`off` stay strings, merge
+//! keys (`<<`) are not merged, and a `%YAML 1.1` directive does not switch
+//! the reader to YAML 1.1. Unedited documents render byte-identically,
+//! including comments, blank lines, CRLF or LF line endings, a trailing
+//! newline or its absence, quoting and block scalars, flow collections,
+//! anchors and aliases, tags, directives, and document separators.
+//!
 //! Generic edits cover mapping keys, sequence indices, and scalar values;
-//! comments, blank lines, anchors, and layout of untouched nodes stay in
-//! place. The generic projection is the portable structural subset: aliases
-//! and anchored nodes remain readable, while explicit tags, merge keys
-//! (`<<`), and non-string mapping keys are preserved for the native API and
-//! report `Unsupported` rather than being flattened. Multi-document inputs
-//! are read and edited through [`YamlStream`]; [`YamlConfigDocument`] accepts
-//! one document.
+//! comments, blank lines, anchors, tags, directives, and layout of untouched
+//! nodes stay in place. The generic projection is the portable structural
+//! subset: aliases and anchored nodes remain readable, while explicit tags,
+//! merge keys (`<<`), and non-string mapping keys are preserved for the
+//! native API and report `Unsupported` rather than being flattened. All
+//! edits in one [`ConfigDocument::apply`] call are transactional: a failed
+//! edit leaves the document byte-identical.
+//!
+//! Multi-document inputs are read and edited through [`YamlStream`];
+//! [`YamlConfigDocument`] accepts one document and rejects a stream with a
+//! typed [`ConfigError::Parse`] error. Malformed input likewise produces a
+//! [`ConfigError::Parse`] error and no document. A missing store file opens
+//! as an empty document; edits then create it.
+//!
+//! [`YamlConfigStore`] and [`YamlStreamStore`] write files atomically: the
+//! rendered bytes go to a process-unique temporary file, are fsynced, and
+//! replace the target with a rename. Concurrent saves never expose a partial
+//! file; the last completed save wins.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fibrae_config::{
   ConfigBinding, ConfigDocument, ConfigEdit, ConfigError, ConfigPath, ConfigStore, Mapping, Origin,
@@ -20,8 +41,11 @@ use fibrae_config::{
 };
 use oneyaml::{
   Document, DocumentMut, EditError, NodeKind, NodeMut, NodeRef, Path as YamlPath, ScalarStyle,
-  Stream, Value as YamlValue,
+  Settings, Stream, Value as YamlValue,
 };
+
+/// YAML 1.2.2 Core settings with every YAML 1.1 behaviour off.
+const SETTINGS: Settings = Settings::new();
 
 /// A parsed YAML document with format-preserving generic edits.
 #[derive(Clone, Debug)]
@@ -34,10 +58,14 @@ pub struct YamlConfigDocument {
 pub type YamlDocument = YamlConfigDocument;
 
 impl YamlConfigDocument {
-  /// Parse one YAML document.
+  /// Parse one YAML document with YAML 1.2.2 Core settings.
+  ///
+  /// Malformed input and input holding more than one document return
+  /// [`ConfigError::Parse`] and no document is produced; use [`YamlStream`]
+  /// for multi-document input.
   pub fn parse(source: &str) -> Result<Self, ConfigError> {
-    let document =
-      Document::parse(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    let document = Document::parse_with(source, &SETTINGS)
+      .map_err(|error| ConfigError::Parse(error.to_string()))?;
     Ok(Self {
       document,
       source: None,
@@ -227,6 +255,11 @@ fn to_yaml(value: &Value) -> Result<YamlValue, ConfigError> {
     Value::Integer(number) => YamlValue::from(*number),
     Value::Float(number) => YamlValue::from(*number),
     Value::String(text) => YamlValue::from(text.clone()),
+    Value::Redacted => {
+      return Err(ConfigError::Unsupported(
+        "redacted values are display-only and cannot be written".into(),
+      ));
+    }
     Value::Sequence(values) => {
       let mut sequence = Vec::new();
       for value in values {
@@ -527,9 +560,13 @@ pub struct YamlStream {
 }
 
 impl YamlStream {
-  /// Parse every document of a YAML stream.
+  /// Parse every document of a YAML stream with YAML 1.2.2 Core settings.
+  ///
+  /// Any malformed document rejects the whole stream with
+  /// [`ConfigError::Parse`] and no stream is produced.
   pub fn parse(source: &str) -> Result<Self, ConfigError> {
-    let stream = Stream::parse(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    let stream = Stream::parse_with(source, &SETTINGS)
+      .map_err(|error| ConfigError::Parse(error.to_string()))?;
     Ok(Self {
       stream,
       source: None,
@@ -592,7 +629,12 @@ impl YamlStream {
   }
 }
 
-/// A file-backed YAML configuration store.
+/// A file-backed YAML configuration store with atomic writes.
+///
+/// Saves write a process-unique temporary file, fsync it, and rename it over
+/// the target, so readers see either the old or the new complete file.
+/// Concurrent saves are safe; the last completed save wins. A missing file
+/// opens as an empty document; saving creates it.
 #[derive(Debug)]
 pub struct YamlConfigStore {
   root: PathBuf,
@@ -647,6 +689,9 @@ impl ConfigStore for YamlConfigStore {
 }
 
 /// A file-backed store for multi-document YAML streams with atomic writes.
+///
+/// Saves use the same process-unique temporary file, fsync, and rename path
+/// as [`YamlConfigStore`], so concurrent saves never expose a partial stream.
 #[derive(Debug)]
 pub struct YamlStreamStore {
   root: PathBuf,
@@ -701,6 +746,20 @@ impl YamlStreamStore {
   }
 }
 
+/// A process-unique temporary path next to the target, hidden from normal
+/// directory listings. The counter keeps two threads in one process from
+/// choosing the same name; the process id separates processes.
+fn temporary_path(parent: &Path, name: &str, sequence: u64) -> PathBuf {
+  parent.join(format!(".{name}.tmp-{}-{sequence}", std::process::id()))
+}
+
+static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const TEMPORARY_NAME_ATTEMPTS: u64 = 16;
+
+/// Write `bytes` atomically: create a hidden, process-unique temporary file
+/// next to `path` without truncating an existing one, fsync it, and rename it
+/// over `path`. A failed write or rename removes the temporary file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
   let parent = path
     .parent()
@@ -709,18 +768,53 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     .file_name()
     .and_then(|name| name.to_str())
     .ok_or_else(|| ConfigError::Io("path has no file name".into()))?;
-  let temporary = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-  {
-    use std::io::Write;
-    let mut file =
-      std::fs::File::create(&temporary).map_err(|error| ConfigError::Io(error.to_string()))?;
-    file
-      .write_all(bytes)
-      .map_err(|error| ConfigError::Io(error.to_string()))?;
-    file
-      .sync_all()
-      .map_err(|error| ConfigError::Io(error.to_string()))?;
+  let mut last_error: Option<std::io::Error> = None;
+  for _ in 0..TEMPORARY_NAME_ATTEMPTS {
+    let sequence = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = temporary_path(parent, name, sequence);
+    let mut file = match OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(&temporary)
+    {
+      Ok(file) => file,
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        last_error = Some(error);
+        continue;
+      }
+      Err(error) => return Err(ConfigError::Io(error.to_string())),
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+      let _ = std::fs::remove_file(&temporary);
+      return Err(ConfigError::Io(error.to_string()));
+    }
+    return Ok(());
   }
-  std::fs::rename(&temporary, path).map_err(|error| ConfigError::Io(error.to_string()))?;
-  Ok(())
+  Err(ConfigError::Io(last_error.map_or_else(
+    || "could not create a temporary file".to_owned(),
+    |error| error.to_string(),
+  )))
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use super::temporary_path;
+
+  #[test]
+  fn temporary_paths_are_hidden_and_unique() {
+    let first = temporary_path(Path::new("/tmp"), "demo.yaml", 0);
+    let second = temporary_path(Path::new("/tmp"), "demo.yaml", 1);
+    assert_ne!(first, second);
+    let name = first
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default();
+    assert!(name.starts_with(".demo.yaml.tmp-"), "{name}");
+    assert!(name.contains(&std::process::id().to_string()), "{name}");
+  }
 }

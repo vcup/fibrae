@@ -1,0 +1,4 @@
+# broken configuration
+service:
+  port: [8080
+  host: localhost

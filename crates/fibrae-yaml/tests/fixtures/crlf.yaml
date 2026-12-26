@@ -1,0 +1,7 @@
+# crlf header
+name: demo  # inline
+list:
+  - a
+  - b
+
+# footer

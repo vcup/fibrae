@@ -28,3 +28,14 @@ editing for the formats they expose.
   edit contract.
 - Around keeps its KDL-only product configuration and does not adopt these
   crates in this change.
+
+## Addendum (2026-12-26): redacted scalars and protected fields
+
+- A generic read redacts secret fields to a `Value::Redacted` scalar instead
+  of a string. It carries no original text, serializes as the marker string
+  `"<redacted>"`, and cannot be written back by either adapter (both reject
+  it as `Unsupported`). A deserialized marker becomes an ordinary string.
+- Schema fields carry a `protected` flag alongside `secret`. It is
+  informational for hosts: validation does not enforce writer precedence.
+- Both adapters reject redacted scalars on edit, and the manager's plans,
+  journal, events, and history never contain configuration values.

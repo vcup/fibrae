@@ -1,0 +1,11 @@
+# stream header
+%YAML 1.2
+---
+first: 1  # keep
+...
+# between documents
+%TAG !e! tag:example.com,2000:app/
+---
+second: !e!widget value
+third: 3
+# stream footer

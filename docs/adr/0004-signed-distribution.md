@@ -30,3 +30,17 @@ must never load native code.
   validates path components, rejects symlinked payloads, and locks concurrent
   writers. It does not track activation or leases; the manager removes
   packages only after retirement.
+
+## Addendum (2026-12-26): installed-version preference and store state
+
+- `resolve_preferring` accepts preferred manifests (normally the installed
+  set, current selection first) and chooses the first satisfying preferred
+  manifest before falling back to the highest satisfying candidate. This
+  keeps an installed selection stable when a source also offers a newer
+  version that satisfies a dependency range. Preferred order is significant;
+  preferred manifests need not appear in the candidate list. Identical
+  duplicates collapse, while differing manifests for one ID/version still
+  report `ambiguous_candidate`.
+- The store does not track activation. A removal step is guarded by the
+  manager, which refuses to remove the active generation with
+  `current_package` before touching the store.

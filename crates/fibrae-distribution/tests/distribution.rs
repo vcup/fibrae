@@ -11,6 +11,7 @@ use std::sync::{Arc, Barrier};
 
 use fibrae_abi::AbiDescriptor;
 use fibrae_config::{AdditionalFields, Field, Schema};
+use fibrae_distribution::resolve_preferring;
 use fibrae_distribution::{
   Dependency, DistributionError, LocalPackage, Manifest, Metadata, PackageSource, PackageStore,
   Payload, PolicyDecision, SignatureStatus, Sources, TrustPolicy, abi_compatible, digest_bytes,
@@ -390,6 +391,99 @@ fn dependency_resolution_orders_dependencies_first() {
       .collect::<Vec<_>>(),
     ["base", "plugin"]
   );
+}
+
+#[test]
+fn preferred_manifests_win_over_higher_source_candidates() {
+  // An installed selection stays stable even when a source offers a newer
+  // version that still satisfies the requirement.
+  let mut plugin = manifest("plugin", "1.0.0");
+  plugin.dependencies = vec![Dependency {
+    id: "base".into(),
+    requirement: "^1".into(),
+  }];
+  let mut base_source = manifest("base", "1.4.0");
+  base_source.dependencies = Vec::new();
+  let mut base_installed = manifest("base", "1.2.0");
+  base_installed.dependencies = Vec::new();
+  let ordered = resolve_preferring(
+    &[Dependency {
+      id: "plugin".into(),
+      requirement: "^1".into(),
+    }],
+    &[plugin.clone(), base_source.clone()],
+    &[base_installed.clone()],
+  )
+  .expect("resolve");
+  assert_eq!(
+    ordered
+      .iter()
+      .map(|manifest| (manifest.id.as_str(), manifest.version.to_string()))
+      .collect::<Vec<_>>(),
+    [("base", "1.2.0".to_owned()), ("plugin", "1.0.0".to_owned())]
+  );
+  // Without a preference the highest satisfying candidate is chosen.
+  let ordered = resolve(
+    &[Dependency {
+      id: "plugin".into(),
+      requirement: "^1".into(),
+    }],
+    &[plugin, base_source],
+  )
+  .expect("resolve");
+  assert_eq!(ordered[0].version.to_string(), "1.4.0");
+  let _ = base_installed;
+}
+
+#[test]
+fn preferred_manifests_need_not_appear_in_candidates() {
+  let mut plugin = manifest("plugin", "1.0.0");
+  plugin.dependencies = vec![Dependency {
+    id: "base".into(),
+    requirement: "^1".into(),
+  }];
+  let mut base = manifest("base", "1.0.0");
+  base.dependencies = Vec::new();
+  let ordered = resolve_preferring(
+    &[Dependency {
+      id: "plugin".into(),
+      requirement: "^1".into(),
+    }],
+    &[plugin],
+    &[base],
+  )
+  .expect("resolve");
+  assert_eq!(ordered.len(), 2);
+  assert_eq!(ordered[0].id, "base");
+}
+
+#[test]
+fn preferred_order_is_significant_and_duplicates_still_report_ambiguity() {
+  let mut first = manifest("base", "1.0.0");
+  first.dependencies = Vec::new();
+  let mut second = first.clone();
+  second.capabilities = vec!["other".into()];
+  // Identical manifests collapse; differing manifests for the same version
+  // remain ambiguous even when one of them is preferred.
+  let roots = [Dependency {
+    id: "base".into(),
+    requirement: "^1".into(),
+  }];
+  let identical = resolve_preferring(&roots, &[first.clone(), first.clone()], &[first.clone()])
+    .expect("identical duplicates collapse");
+  assert_eq!(identical.len(), 1);
+  let error = resolve_preferring(&roots, &[first.clone(), second.clone()], &[first])
+    .expect_err("differing duplicates");
+  assert_eq!(error.code(), "ambiguous_candidate");
+  // First preferred manifest wins among several satisfying installed copies.
+  let mut older = manifest("base", "1.0.0");
+  older.dependencies = Vec::new();
+  let mut newer = manifest("base", "1.1.0");
+  newer.dependencies = Vec::new();
+  let chosen = resolve_preferring(&roots, &[], &[older.clone(), newer.clone()]).expect("preferred");
+  assert_eq!(chosen[0].version.to_string(), "1.0.0");
+  let chosen = resolve_preferring(&roots, &[], &[newer, older]).expect("preferred");
+  assert_eq!(chosen[0].version.to_string(), "1.1.0");
 }
 
 #[test]

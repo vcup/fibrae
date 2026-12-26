@@ -1,0 +1,7 @@
+node \
+    arg
+server key=\
+    1 {
+  child \
+      value
+}
