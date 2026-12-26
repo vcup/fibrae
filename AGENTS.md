@@ -1,6 +1,6 @@
 # Agent guidance
 
-Read [CONTEXT.md](CONTEXT.md), the ADRs under [docs/adr](docs/adr/), and the
+Read [GLOSSARY.md](GLOSSARY.md), the ADRs under [docs/adr](docs/adr/), and the
 crate README before changing an area.
 
 - Work on `master`. Do not use `main`.
@@ -16,3 +16,17 @@ crate README before changing an area.
 - ADR bodies are immutable. Supersede or add a dated addendum instead of
   rewriting accepted decisions.
 - Do not commit machine-local dependency patches.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for `vcup/fibrae`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five canonical triage labels are `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: domain vocabulary is in `GLOSSARY.md` at the repo root, and decisions are in `docs/adr/`. See `docs/agents/domain.md`.

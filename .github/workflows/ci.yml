@@ -27,7 +27,7 @@ jobs:
           # Preservation-test fixtures under tests/fixtures deliberately carry a
           # user's existing whitespace, including tabs; they are labeled test
           # data and excluded from this check.
-          if grep -rIn --include='*.rs' --include='*.kdl' --include='*.yaml' --include='*.yml' --exclude-dir=fixtures $'\t' crates docs CHANGELOG.md README.md CONTEXT.md AGENTS.md CONTRIBUTING.md; then
+          if grep -rIn --include='*.rs' --include='*.kdl' --include='*.yaml' --include='*.yml' --exclude-dir=fixtures $'\t' crates docs CHANGELOG.md README.md GLOSSARY.md AGENTS.md CONTRIBUTING.md; then
             echo "tabs found in authored files" >&2
             exit 1
           fi

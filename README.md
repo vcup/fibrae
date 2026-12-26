@@ -69,4 +69,4 @@ it.
 Decisions are recorded under [docs/adr](docs/adr/): workspace and quality
 rules, generic ABI, format-neutral configuration, signed distribution,
 headless manager ownership, and supply-chain gates. Domain vocabulary is in
-[CONTEXT.md](CONTEXT.md).
+[GLOSSARY.md](GLOSSARY.md).
