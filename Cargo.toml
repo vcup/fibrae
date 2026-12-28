@@ -9,6 +9,7 @@ members = [
   "crates/fibrae-kdl",
   "crates/fibrae-yaml",
   "crates/fibrae-distribution",
+  "crates/fibrae-loader",
   "crates/fibrae-manager",
 ]
 
@@ -34,6 +35,7 @@ fibrae-config = { path = "crates/fibrae-config" }
 fibrae-kdl = { path = "crates/fibrae-kdl" }
 fibrae-yaml = { path = "crates/fibrae-yaml" }
 fibrae-distribution = { path = "crates/fibrae-distribution" }
+fibrae-loader = { path = "crates/fibrae-loader" }
 fibrae-manager = { path = "crates/fibrae-manager" }
 
 base64 = "0.22"

@@ -158,6 +158,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fibrae-loader"
+version = "0.0.0"
+dependencies = [
+ "fibrae",
+ "fibrae-abi",
+ "fibrae-artifacts",
+ "fibrae-artifacts-test-fixture",
+ "fibrae-config",
+ "fibrae-distribution",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fibrae-manager"
 version = "0.0.0"
 dependencies = [
