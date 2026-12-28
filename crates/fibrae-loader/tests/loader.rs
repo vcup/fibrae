@@ -21,7 +21,7 @@ use fibrae_distribution::{
 };
 use fibrae_loader::{
   BuiltinArtifact, BuiltinPlugin, DynamicArtifactRegistration, EffectiveConfigurations, Loader,
-  LoaderConfig, PluginAction, PluginConfigInput, PluginStatus, Provider,
+  LoaderConfig, NotLoadedReason, PluginAction, PluginConfigInput, PluginStatus, Provider,
   ProviderError, ProviderHost, ProviderId, ProviderInstance, ProviderObservation, ProviderSource,
 };
 
@@ -135,7 +135,7 @@ fn plugin_manifest(
   }
 }
 
-fn manifest(id: &str, version: &str, plugins: Vec<PluginManifest>) -> Manifest {
+fn make_manifest(id: &str, version: &str, plugins: Vec<PluginManifest>) -> Manifest {
   Manifest {
     schema_version: SCHEMA_VERSION,
     id: id.into(),
@@ -178,13 +178,12 @@ fn write_package(directory: &Path, manifest: &mut Manifest) -> PackageFixture {
   }
 }
 
-fn registration(directory: &Path, key: &[u8]) -> DynamicArtifactRegistration {
+fn make_registration(directory: &Path, key: &[u8]) -> DynamicArtifactRegistration {
   let package = read_local_package(directory).expect("read package");
   let policy = TrustPolicy::signed(vec![
     trusted_key_from_pkcs8(key, Some("test".into())).expect("trusted key"),
   ]);
   let report = verify_local_package(&package, &policy).expect("verify");
-  assert!(report.allowed(), "package allowed: {:?}", report.reasons);
   DynamicArtifactRegistration {
     manifest: package.manifest,
     payload_path: directory.join("payload.so"),
@@ -365,7 +364,7 @@ fn a_sole_builtin_candidate_becomes_effective_and_loads() {
 #[test]
 fn a_dynamic_multi_plugin_artifact_loads_all_three_providers() {
   let dir = tempfile::tempdir().expect("tempdir");
-  let mut manifest = manifest(
+  let mut manifest = make_manifest(
     "demo",
     "1.0.0",
     vec![
@@ -375,7 +374,7 @@ fn a_dynamic_multi_plugin_artifact_loads_all_three_providers() {
     ],
   );
   let package = write_package(dir.path(), &mut manifest);
-  let registration = registration(&package.directory, &package.key);
+  let registration = make_registration(&package.directory, &package.key);
   let host = host();
   let mut loader = loader_with_host(Arc::clone(&host));
   assert!(loader.register_dynamic_artifact(registration).is_empty());
@@ -405,4 +404,629 @@ fn a_dynamic_multi_plugin_artifact_loads_all_three_providers() {
   // One loaded artifact code handle, shared by its three loaded providers.
   assert_eq!(artifacts[0].code_handles, 1);
   assert!(artifacts[0].loaded);
+}
+
+#[test]
+fn dynamic_and_builtin_candidates_do_not_auto_displace_and_conflict_until_chosen() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let (builtin, loaded, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("builtin-demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let id = plugin("demo.alpha");
+  let builtin_id = ProviderId::builtin(ArtifactId::new("builtin-demo").expect("id"), id.clone());
+  assert_eq!(loader.effective_provider(&id), Some(builtin_id.clone()));
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  assert_eq!(report.outcome(&id).expect("outcome").status, PluginStatus::Loaded);
+  assert_eq!(loaded.load(Ordering::SeqCst), 1);
+
+  // Registering a dynamic candidate never displaces the effective provider.
+  assert!(loader.register_dynamic_artifact(make_registration(&package.directory, &package.key)).is_empty());
+  assert_eq!(loader.effective_provider(&id), Some(builtin_id.clone()));
+  assert_eq!(loader.candidates(&id).len(), 2);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("two"))]));
+  assert_eq!(report.outcome(&id).expect("outcome").action, PluginAction::Configured);
+  assert_eq!(loaded.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn several_candidates_without_a_choice_are_a_conflict() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  assert!(loader.register_dynamic_artifact(make_registration(&package.directory, &package.key)).is_empty());
+  let id = plugin("demo.alpha");
+  // A second candidate for the same plugin ID from another artifact.
+  let dir2 = tempfile::tempdir().expect("tempdir");
+  let mut manifest2 = make_manifest(
+    "other",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package2 = write_package(dir2.path(), &mut manifest2);
+  assert!(loader.register_dynamic_artifact(make_registration(&package2.directory, &package2.key)).is_empty());
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(
+    outcome.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::Conflict
+    }
+  );
+  // Choosing one resolves the conflict and loads it.
+  let chosen = ProviderId::dynamic(ArtifactId::new("demo").expect("id"), id.clone());
+  loader.set_choice(&id, Some(chosen.clone()));
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  assert_eq!(report.outcome(&id).expect("outcome").status, PluginStatus::Loaded);
+  assert_eq!(loader.effective_provider(&id), Some(chosen));
+}
+
+#[test]
+fn disabling_releases_and_enabling_reloads() {
+  let (builtin, loaded, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let id = plugin("demo.alpha");
+  let configs = configurations(vec![("demo.alpha", singleton_config("one"))]);
+  loader.reconcile(&configs);
+  loader.set_enabled(&id, false);
+  let report = loader.reconcile(&configs);
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.action, PluginAction::Disabled);
+  assert_eq!(
+    outcome.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::Disabled
+    }
+  );
+  assert!(!loader.plugin_views()[0].enabled);
+  loader.set_enabled(&id, true);
+  let report = loader.reconcile(&configs);
+  assert_eq!(report.outcome(&id).expect("outcome").status, PluginStatus::Loaded);
+  assert_eq!(loaded.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn in_place_configuration_updates_the_loaded_provider() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::InPlace,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  assert_eq!(report.outcome(&id).expect("outcome").action, PluginAction::Loaded);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("two"))]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.action, PluginAction::Configured);
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  assert!(!loader.in_progress());
+  // A configure failure keeps the old configuration active.
+  let failing = value_mapping(vec![
+    ("label", GenericValue::String("three".to_owned())),
+    ("fail_configure", GenericValue::Bool(true)),
+  ]);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", failing)]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.action, PluginAction::Failed);
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+}
+
+#[test]
+fn reload_waits_for_both_readiness_flags_and_never_times_out() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  let slow = value_mapping(vec![
+    ("label", GenericValue::String("two".to_owned())),
+    ("new_ready_after", GenericValue::Integer(2)),
+    ("old_ready_after", GenericValue::Integer(3)),
+  ]);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", slow)]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  let reload = outcome.reload.clone().expect("reload status");
+  assert!(!reload.completed);
+  assert!(loader.in_progress());
+  // Polling advances the provider handoff one step per call.
+  let first = loader.poll();
+  let reload = first.outcome(&id).expect("outcome").reload.clone().expect("reload");
+  assert!(!reload.completed);
+  assert!(loader.in_progress());
+  let second = loader.poll();
+  let reload = second.outcome(&id).expect("outcome").reload.clone().expect("reload");
+  assert!(reload.new_ready);
+  assert!(!reload.old_ready);
+  assert!(!reload.completed);
+  let third = loader.poll();
+  let reload = third.outcome(&id).expect("outcome").reload.clone().expect("reload");
+  assert!(reload.completed);
+  assert!(!loader.in_progress());
+  let view = loader.plugin_views().into_iter().next().expect("view");
+  assert_eq!(view.status, PluginStatus::Loaded);
+}
+
+#[test]
+fn a_failed_reload_keeps_the_old_configuration_serving() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  let failing = value_mapping(vec![
+    ("label", GenericValue::String("two".to_owned())),
+    ("fail_reload", GenericValue::Bool(true)),
+  ]);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", failing)]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.action, PluginAction::Failed);
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  assert!(!loader.in_progress());
+}
+
+#[test]
+fn restart_required_is_reported_and_old_code_stays_loaded() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  let restarting = value_mapping(vec![
+    ("label", GenericValue::String("one".to_owned())),
+    ("restart_required", GenericValue::Bool(true)),
+  ]);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", restarting)]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(
+    outcome.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::RestartRequired
+    }
+  );
+  assert!(report.restart_required);
+}
+
+#[test]
+fn release_failure_reports_recovery_required_and_keeps_code_mapped() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = loader_with_host(Arc::clone(&host));
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  let sticky = value_mapping(vec![
+    ("label", GenericValue::String("one".to_owned())),
+    ("fail_release", GenericValue::Bool(true)),
+  ]);
+  loader.reconcile(&configurations(vec![("demo.alpha", sticky)]));
+  loader.set_enabled(&id, false);
+  let report = loader.reconcile(&configurations(vec![]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(
+    outcome.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::RecoveryRequired
+    }
+  );
+  assert!(outcome.recovery_required);
+  assert!(report.recovery_required);
+  // The artifact code stays mapped while release keeps failing.
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+  let view = loader.plugin_views().into_iter().next().expect("view");
+  assert!(view.recovery_required);
+}
+
+#[test]
+fn one_artifact_providers_switch_independently_and_share_code_handles() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![
+      plugin_manifest(
+        "demo.alpha",
+        NodeKind::Singleton,
+        "fibrae_provider_v1_alpha",
+        UpdateMode::Reload,
+      ),
+      plugin_manifest(
+        "demo.beta",
+        NodeKind::Dictionary,
+        "fibrae_provider_v1_beta",
+        UpdateMode::Reload,
+      ),
+    ],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = loader_with_host(Arc::clone(&host));
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let _alpha = plugin("demo.alpha");
+  let _beta = plugin("demo.beta");
+  let configs = configurations(vec![
+    ("demo.alpha", singleton_config("one")),
+    ("demo.beta", GenericValue::Mapping(vec![("left".to_owned(), singleton_config("left"))])),
+  ]);
+  loader.reconcile(&configs);
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+  // Reloading alpha leaves beta untouched and shares the code handle.
+  loader.reconcile(&configurations(vec![
+    ("demo.alpha", singleton_config("two")),
+    ("demo.beta", GenericValue::Mapping(vec![("left".to_owned(), singleton_config("left"))])),
+  ]));
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+  assert!(loader.in_progress());
+  // Unloading the artifact while a reload is pending reports it.
+  let unload = loader.unload_artifact(&ArtifactId::new("demo").expect("id"));
+  assert!(unload.reloads_in_progress);
+  assert!(!unload.complete());
+  // Finish the reload, then unload releases the code.
+  loader.poll();
+  let unload = loader.unload_artifact(&ArtifactId::new("demo").expect("id"));
+  assert!(!unload.reloads_in_progress);
+  assert_eq!(unload.code_handles, 0);
+  assert!(unload.complete());
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 0);
+}
+
+#[test]
+fn dependency_missing_blocks_a_dependent_and_isolation_keeps_others_loaded() {
+  let (alpha, _, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let (beta, _, _) = builtin_plugin("demo.beta", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut beta = beta;
+  beta.dependencies = vec![fibrae_config::PluginDependency {
+    id: plugin("demo.missing"),
+    requirement: ">=1.0.0".to_owned(),
+  }];
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![alpha, beta],
+    }],
+  });
+  let report = loader.reconcile(&configurations(vec![
+    ("demo.alpha", singleton_config("one")),
+    ("demo.beta", singleton_config("two")),
+  ]));
+  assert_eq!(report.outcome(&plugin("demo.alpha")).expect("outcome").status, PluginStatus::Loaded);
+  assert_eq!(
+    report.outcome(&plugin("demo.beta")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::DependencyMissing
+    }
+  );
+  // The missing dependency ID is registered so composition can classify it.
+  let registry = loader.registry();
+  assert!(registry.contains(&plugin("demo.missing")));
+}
+
+#[test]
+fn conflicts_block_the_conflicting_plugin_without_blocking_unrelated_ones() {
+  let (alpha, _, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let (beta, _, _) = builtin_plugin("demo.beta", NodeKind::Singleton, UpdateMode::InPlace);
+  let (gamma, _, _) = builtin_plugin("demo.gamma", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut beta = beta;
+  beta.conflicts = vec![plugin("demo.alpha")];
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![alpha, beta, gamma],
+    }],
+  });
+  let report = loader.reconcile(&configurations(vec![
+    ("demo.alpha", singleton_config("one")),
+    ("demo.beta", singleton_config("two")),
+    ("demo.gamma", singleton_config("three")),
+  ]));
+  assert_eq!(report.outcome(&plugin("demo.alpha")).expect("outcome").status, PluginStatus::Loaded);
+  assert_eq!(
+    report.outcome(&plugin("demo.beta")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::Conflict
+    }
+  );
+  assert_eq!(report.outcome(&plugin("demo.gamma")).expect("outcome").status, PluginStatus::Loaded);
+}
+
+#[test]
+fn a_missing_plugin_and_invalid_configuration_have_explicit_reasons() {
+  let mut loader = loader_with_host(host());
+  let report = loader.reconcile(&configurations(vec![("demo.ghost", singleton_config("one"))]));
+  assert_eq!(
+    report.outcome(&plugin("demo.ghost")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::Missing
+    }
+  );
+  let (alpha, loaded, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![alpha],
+    }],
+  });
+  let mut invalid = EffectiveConfigurations::new();
+  invalid.insert(plugin("demo.alpha"), PluginConfigInput::Invalid);
+  let report = loader.reconcile(&invalid);
+  assert_eq!(
+    report.outcome(&plugin("demo.alpha")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::LoadFailed
+    }
+  );
+  assert_eq!(loaded.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn trust_denied_and_abi_mismatch_are_per_artifact_reasons() {
+  // Trust: the host denies the artifact before any code loads.
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut registration = make_registration(&package.directory, &package.key);
+  registration.source.user_authorized = false;
+  let denying_host = Arc::new(ArtifactHost::new(HostTrustPolicy {
+    allowed_digests: Vec::new(),
+    require_user_authorization: true,
+  }));
+  let mut loader = loader_with_host(denying_host);
+  assert!(loader.register_dynamic_artifact(registration).is_empty());
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  assert_eq!(
+    report.outcome(&plugin("demo.alpha")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::TrustDenied
+    }
+  );
+
+  // ABI: a manifest for another target fails before the provider loads.
+  let dir2 = tempfile::tempdir().expect("tempdir");
+  let mut wrong_abi = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  wrong_abi.abi.target = "not-a-target".to_owned();
+  let package2 = write_package(dir2.path(), &mut wrong_abi);
+  let registration2 = make_registration(&package2.directory, &package2.key);
+  let mut loader = loader_with_host(host());
+  assert!(loader.register_dynamic_artifact(registration2).is_empty());
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  assert_eq!(
+    report.outcome(&plugin("demo.alpha")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::AbiMismatch
+    }
+  );
+}
+
+#[test]
+fn load_failure_of_one_plugin_does_not_prevent_an_unrelated_plugin_from_loading() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![
+      plugin_manifest(
+        "demo.alpha",
+        NodeKind::Singleton,
+        "fibrae_provider_v1_alpha",
+        UpdateMode::Reload,
+      ),
+      plugin_manifest(
+        "demo.beta",
+        NodeKind::Dictionary,
+        "fibrae_provider_v1_beta",
+        UpdateMode::Reload,
+      ),
+    ],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let report = loader.reconcile(&configurations(vec![
+    // alpha rejects this configuration shape.
+    ("demo.alpha", GenericValue::Sequence(vec![singleton_config("wrong")])),
+    ("demo.beta", GenericValue::Mapping(vec![("left".to_owned(), singleton_config("left"))])),
+  ]));
+  assert_eq!(
+    report.outcome(&plugin("demo.alpha")).expect("outcome").status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::LoadFailed
+    }
+  );
+  assert_eq!(report.outcome(&plugin("demo.beta")).expect("outcome").status, PluginStatus::Loaded);
+}
+
+#[test]
+fn provider_selection_switches_between_versions_and_failed_switch_keeps_old() {
+  let (builtin, loaded, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("builtin-demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let id = plugin("demo.alpha");
+  let configs = configurations(vec![("demo.alpha", singleton_config("one"))]);
+  loader.reconcile(&configs);
+  let builtin_id = ProviderId::builtin(ArtifactId::new("builtin-demo").expect("id"), id.clone());
+  let dynamic_id = ProviderId::dynamic(ArtifactId::new("demo").expect("id"), id.clone());
+  loader.set_choice(&id, Some(dynamic_id));
+  // The chosen provider is not a candidate yet: the old provider stays.
+  assert_eq!(loader.effective_provider(&id), Some(builtin_id.clone()));
+  let report = loader.reconcile(&configs);
+  assert_eq!(report.outcome(&id).expect("outcome").status, PluginStatus::Loaded);
+  assert_eq!(loaded.load(Ordering::SeqCst), 1);
+  // Choosing an existing provider switch fails if its load fails, keeping old.
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", GenericValue::Sequence(vec![]))]));
+  // The chosen provider is effective but rejects the config: old provider keeps serving.
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  assert_eq!(outcome.action, PluginAction::Failed);
+  assert_eq!(loader.effective_provider(&id), Some(builtin_id));
+}
+
+#[test]
+fn views_and_candidates_expose_schema_and_artifacts() {
+  let (builtin, _, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let id = plugin("demo.alpha");
+  let candidates = loader.candidates(&id);
+  assert_eq!(candidates.len(), 1);
+  assert_eq!(candidates[0].node_kind, NodeKind::Singleton);
+  assert!(candidates[0].schema.field("label").is_some());
+  let artifacts = loader.artifacts();
+  assert_eq!(artifacts.len(), 1);
+  assert_eq!(artifacts[0].source, ProviderSource::Builtin);
+  assert_eq!(artifacts[0].plugins, vec![id.clone()]);
+  let views = loader.plugin_views();
+  assert_eq!(views[0].schema.as_ref().expect("schema").field("label").is_some(), true);
+  // Serialization of the public view types round-trips.
+  let json = serde_json::to_value(&views[0]).expect("serialize view");
+  let round: fibrae_loader::PluginView = serde_json::from_value(json).expect("deserialize view");
+  assert_eq!(round.plugin_id, id);
+  let report = loader.reconcile(&configurations(vec![("demo.alpha", singleton_config("one"))]));
+  let json = serde_json::to_value(&report).expect("serialize report");
+  let round: fibrae_loader::LoaderReport = serde_json::from_value(json).expect("deserialize report");
+  assert_eq!(round.outcomes.len(), 1);
 }

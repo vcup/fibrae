@@ -567,6 +567,30 @@ impl Loader {
     for state in self.plugins.values_mut() {
       state.candidates.clear();
     }
+    self.plugins.retain(|plugin_id, state| {
+      let keep = state.loaded.is_some()
+        || !state.retained.is_empty()
+        || !state.enabled
+        || state.choice.is_some()
+        || state.recovery_required
+        || state.status != PluginStatus::NotLoaded {
+          reason: NotLoadedReason::Missing,
+        };
+      keep
+        || self.builtins.iter().any(|artifact| {
+          artifact
+            .plugins
+            .iter()
+            .any(|plugin| &plugin.id == plugin_id)
+        })
+        || self.dynamics.values().any(|registration| {
+          registration
+            .manifest
+            .plugins
+            .iter()
+            .any(|plugin| &plugin.id == plugin_id)
+        })
+    });
     let builtins = self.builtins.clone();
     for artifact in &builtins {
       for plugin in &artifact.plugins {
@@ -651,6 +675,9 @@ impl Loader {
             .find(|candidate| &candidate.id == effective)
         });
         let first = effective.or_else(|| state.candidates.first());
+        if first.is_none() {
+          return None;
+        }
         let registration = PluginRegistration {
           id: plugin_id.clone(),
           node_kind: first.map(|candidate| candidate.node_kind),
@@ -662,8 +689,9 @@ impl Loader {
             .map(|candidate| candidate.conflicts.clone())
             .unwrap_or_default(),
         };
-        (plugin_id.clone(), registration)
+        Some((plugin_id.clone(), registration))
       })
+      .flatten()
       .collect();
     for (plugin_id, registration) in entries {
       if let Err(error) = registry.register(registration) {
@@ -700,23 +728,22 @@ impl Loader {
     let has = |state: &PluginRuntime, id: &ProviderId| {
       state.candidates.iter().any(|candidate| &candidate.id == id)
     };
+    // An explicit choice wins when it names a candidate.
     if let Some(choice) = state.choice.clone()
       && has(state, &choice)
     {
       state.effective = Some(choice);
       return;
     }
-    if let Some(effective) = state.effective.clone()
-      && has(state, &effective)
-    {
-      return;
-    }
+    // A loaded provider is never displaced by a new candidate.
     if let Some(loaded) = state.loaded.as_ref()
       && has(state, &loaded.provider_id)
     {
       state.effective = Some(loaded.provider_id.clone());
       return;
     }
+    // A sole candidate becomes effective; several with none effective is a
+    // conflict.
     state.effective = match state.candidates.as_slice() {
       [] => None,
       [only] => Some(only.id.clone()),
@@ -979,7 +1006,23 @@ impl Loader {
       Some(PluginConfigInput::Invalid) => {
         return self.handle_invalid_config(plugin_id);
       }
-      None => GenericValue::Null,
+      None => match self.plugins[plugin_id]
+        .effective
+        .as_ref()
+        .and_then(|effective| {
+          self.plugins[plugin_id]
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == effective)
+        })
+        .or_else(|| self.plugins[plugin_id].candidates.first())
+      {
+        // A provider with no configuration input receives its schema defaults.
+        Some(candidate) => {
+          crate::convert::generic_from_config(&candidate.schema.default_value())
+        }
+        None => GenericValue::Null,
+      },
     };
     let loaded_same = self.plugins[plugin_id]
       .loaded
@@ -1135,44 +1178,18 @@ impl Loader {
     });
     match result {
       Some(Ok(())) => {
-        let observation = self
-          .plugins
-          .get_mut(plugin_id)
-          .and_then(|state| state.loaded.as_mut())
-          .map(|loaded| loaded.instance.observe())
-          .unwrap_or_else(|| ProviderObservation::idle(""));
         let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
-        if observation.failed || observation.restart_required {
-          let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Failed, state.status);
-          outcome.message = Some(if observation.restart_required {
-            "provider requires a process restart".to_owned()
-          } else {
-            "reload failed; old configuration remains active".to_owned()
-          });
-          outcome.restart_required = observation.restart_required;
-          state.restart_required = observation.restart_required;
-          outcome.reload = Some(reload_status(plugin_id, &observation, true));
-          return outcome;
-        }
-        let completed = observation.new_ready && observation.old_ready;
-        let reload = reload_status(plugin_id, &observation, completed);
-        if completed {
-          if let Some(loaded) = state.loaded.as_mut() {
-            loaded.config = config.clone();
-          }
-        }
+        // The provider owns the handoff; readiness is observed through poll,
+        // never inferred or timed out here.
+        let observation = ProviderObservation::idle("");
+        let reload = reload_status(plugin_id, &observation, false);
         state.reload = Some(ReloadState {
           config,
           observation,
-          completed,
+          completed: false,
         });
         state.status = PluginStatus::Loaded;
-        let action = if completed {
-          PluginAction::Reloaded
-        } else {
-          PluginAction::Reloaded
-        };
-        let mut outcome = PluginOutcome::new(plugin_id, action, PluginStatus::Loaded);
+        let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Reloaded, PluginStatus::Loaded);
         outcome.reload = Some(reload);
         outcome
       }
