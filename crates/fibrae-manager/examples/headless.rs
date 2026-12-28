@@ -1,29 +1,36 @@
 //! Headless manager example.
 //!
-//! The example builds signed local packages from the artifact fixture and runs
-//! the full manager lifecycle twice: once with the KDL configuration store and
-//! once with the YAML configuration store. Each run installs a package with a
-//! dependency, activates it, reads and plans a configuration change, updates,
-//! rolls back, and uninstalls, printing scan results, plans, approvals,
-//! reports, events, and history. The example returns a serializable view model
-//! showing how a future UI would consume snapshots, plans, and events. It uses
-//! no UI toolkit.
+//! The example builds signed local packages from the artifact fixture, opens
+//! the manager with a small JSON configuration format, and drives the full
+//! lifecycle: preview with a transient fingerprint, direct execute with
+//! polling, provider selection, plugin enablement, configuration apply/save,
+//! update, rollback, and uninstall. It prints a serializable view model showing
+//! how a future UI would consume snapshots, previews, results, and events. It
+//! uses no UI toolkit.
 
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use fibrae_abi::AbiDescriptor;
+use fibrae_abi::{AbiDescriptor, ArtifactId, GenericValue};
 use fibrae_artifacts::{ArtifactHost, TrustPolicy as HostTrustPolicy};
-use fibrae_config::{AdditionalFields, ConfigEdit, ConfigPath, ConfigStore, Field, Schema, Value};
+use fibrae_config::{
+  AdditionalFields, Composition, ConfigError, ConfigurationCandidate, ConfigurationFormat,
+  FieldSchema, NodeKind, PluginId, PluginRegistry, PluginSchema, RawEdit, SemanticDiff, SourceSet,
+  StructuredEdit, UpdateMode, Value, ValueSchema, compose,
+};
 use fibrae_distribution::{
-  Dependency, Manifest, Metadata, Payload, Sources, TrustPolicy, digest_bytes,
-  generate_signing_key, sign_manifest, trusted_key_from_pkcs8,
+  Dependency, Manifest, Metadata, Payload, PluginManifest, SCHEMA_VERSION, Sources, TrustPolicy,
+  digest_bytes, generate_signing_key, sign_manifest, trusted_key_from_pkcs8,
+};
+use fibrae_loader::{
+  BuiltinArtifact, BuiltinPlugin, Provider, ProviderError, ProviderHost, ProviderId,
+  ProviderInstance, ProviderObservation,
 };
 use fibrae_manager::{
-  ActivationRequest, ActivePlugin, Approval, Event, HistoryEntry, Manager, ManagerConfig,
-  ManagerError, Plan, PluginLifecycle, PluginView, Request, ScannedPackage,
+  ConfigSetup, Event, EventSink, Manager, ManagerConfig, OperationOutcome, OperationState,
+  PluginView, Request,
 };
 use serde::Serialize;
 
@@ -34,73 +41,48 @@ fn main() {
   }
 }
 
-/// The configuration format exercised by one run.
-#[derive(Clone, Copy)]
-enum Format {
-  Kdl,
-  Yaml,
-}
-
-impl Format {
-  fn label(self) -> &'static str {
-    match self {
-      Self::Kdl => "kdl",
-      Self::Yaml => "yaml",
-    }
-  }
-
-  fn extension(self) -> &'static str {
-    match self {
-      Self::Kdl => "kdl",
-      Self::Yaml => "yaml",
-    }
-  }
-
-  fn store(self, root: &Path) -> Arc<dyn ConfigStore> {
-    match self {
-      Self::Kdl => Arc::new(fibrae_kdl::KdlConfigStore::new(root)),
-      Self::Yaml => Arc::new(fibrae_yaml::YamlConfigStore::new(root)),
-    }
-  }
-
-  fn seed(self, directory: &Path, id: &str) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(directory)?;
-    let contents = match self {
-      Self::Kdl => "// user comment\nport 8080\ntoken super-secret\n",
-      Self::Yaml => "# user comment\nport: 8080\ntoken: super-secret\n",
-    };
-    fs::write(
-      directory.join(format!("{id}.{}", self.extension())),
-      contents,
-    )?;
-    Ok(())
-  }
-}
-
 /// A serializable view of one run, as a future UI would consume it.
 #[derive(Serialize)]
 struct ViewModel {
-  format: &'static str,
-  scanned: Vec<ScannedPackage>,
-  snapshots: Vec<PluginView>,
-  plans: Vec<Plan>,
+  previews: Vec<fibrae_manager::PreviewSummary>,
+  results: Vec<fibrae_manager::OperationResult>,
+  plugins: Vec<PluginView>,
+  artifacts: Vec<fibrae_manager::ArtifactView>,
+  packages: Vec<fibrae_manager::PackageView>,
+  chains: Vec<fibrae_config::DeclarationChain>,
+  diagnostics: Vec<fibrae_config::Diagnostic>,
+  history: Vec<fibrae_manager::HistoryEntry>,
+  configuration: fibrae_manager::ConfigurationView,
+  configuration_status: fibrae_manager::ConfigurationStatus,
   events: Vec<Event>,
-  history: Vec<HistoryEntry>,
+}
+
+#[derive(Default)]
+struct RecordingSink {
+  events: Mutex<Vec<Event>>,
+}
+
+impl EventSink for RecordingSink {
+  fn emit(&self, event: &Event) {
+    if let Ok(mut events) = self.events.lock() {
+      events.push(event.clone());
+    }
+  }
+}
+
+impl RecordingSink {
+  fn events(&self) -> Vec<Event> {
+    self
+      .events
+      .lock()
+      .map(|events| events.clone())
+      .unwrap_or_default()
+  }
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
   let directory = tempfile::tempdir()?;
-  let mut views = Vec::new();
-  for format in [Format::Kdl, Format::Yaml] {
-    views.push(run_with_store(directory.path(), format)?);
-  }
-  println!("serializable view model (KDL run):");
-  println!("{}", serde_json::to_string_pretty(&views[0])?);
-  Ok(())
-}
-
-fn run_with_store(directory: &Path, format: Format) -> Result<ViewModel, Box<dyn Error>> {
-  let root = directory.join(format.label());
+  let root = directory.path();
   let available = root.join("available");
   let key = generate_signing_key()?;
   write_package(
@@ -109,7 +91,7 @@ fn run_with_store(directory: &Path, format: Format) -> Result<ViewModel, Box<dyn
     &key,
   )?;
   write_package(
-    &available.join("demo"),
+    &available.join("demo1"),
     manifest("demo", "1.0.0", Some(dependency_on_base()))?,
     &key,
   )?;
@@ -118,163 +100,199 @@ fn run_with_store(directory: &Path, format: Format) -> Result<ViewModel, Box<dyn
     manifest("demo", "2.0.0", Some(dependency_on_base()))?,
     &key,
   )?;
-  let config_dir = root.join("config");
-  format.seed(&config_dir, "demo")?;
-  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::default()));
-  let manager = Manager::open(ManagerConfig {
+  let config_root = root.join("config.json");
+  fs::write(&config_root, r#"{"demo.alpha": {"label": "demo"}}"#)?;
+  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::local_same_user()));
+  let sink = Arc::new(RecordingSink::default());
+  let mut manager = Manager::open(ManagerConfig {
     root: root.join("state"),
-    host: Arc::clone(&host),
+    host,
     trust: TrustPolicy::signed(vec![trusted_key_from_pkcs8(&key, Some("example".into()))?]),
     sources: Sources {
       directories: vec![
         available.join("base"),
-        available.join("demo"),
+        available.join("demo1"),
         available.join("demo2"),
       ],
       registries: Vec::new(),
       fetcher: None,
     },
-    lifecycle: Arc::new(ExampleLifecycle {
-      host: Arc::clone(&host),
+    config: Some(ConfigSetup {
+      format: Arc::new(JsonFormat),
+      roots: vec![config_root.clone()],
     }),
-    config: Some(format.store(&config_dir)),
-    events: None,
+    builtins: vec![builtin_alpha()?],
+    kernel: None,
+    events: Some(Arc::clone(&sink) as Arc<dyn EventSink>),
   })?;
-
   let mut view = ViewModel {
-    format: format.label(),
-    scanned: Vec::new(),
-    snapshots: Vec::new(),
-    plans: Vec::new(),
-    events: Vec::new(),
+    previews: Vec::new(),
+    results: Vec::new(),
+    plugins: Vec::new(),
+    artifacts: Vec::new(),
+    packages: Vec::new(),
+    chains: Vec::new(),
+    diagnostics: Vec::new(),
     history: Vec::new(),
+    configuration: manager.configuration_view(),
+    configuration_status: manager.configuration_status(),
+    events: Vec::new(),
   };
 
-  println!("== {} configuration store ==", format.label());
-  view.scanned = manager.scan_sources()?;
-  for package in &view.scanned {
+  println!("== preview and direct execute ==");
+  let request = Request::Install {
+    id: "demo".into(),
+    version: Some("1.0.0".into()),
+  };
+  let preview = manager.preview(&request)?;
+  println!(
+    "preview revision {} fingerprint {}",
+    preview.revision, preview.fingerprint
+  );
+  for artifact in &preview.artifacts {
     println!(
-      "scan: {} {} from {:?} (allowed: {}, abi: {}, signature: {}, dependencies: {:?})",
-      package.id,
-      package.version,
-      package.source,
-      package.allowed,
-      package.abi_ok,
-      package.report.signature,
-      package.dependency_status
+      "artifact {} {} action {:?} allowed {} abi_ok {}",
+      artifact.id, artifact.version, artifact.action, artifact.allowed, artifact.abi_ok
+    );
+  }
+  for package in &preview.packages {
+    println!(
+      "package {} {} signature {} signer {:?} allowed {}",
+      package.id, package.version, package.signature, package.signer, package.allowed
     );
   }
   println!(
-    "reports: {:?}",
-    view.scanned.iter().map(|p| &p.report).collect::<Vec<_>>()
+    "configuration impact: {} declaration(s), {} affected plugin(s), missing {:?}",
+    preview.configuration.declarations,
+    preview.configuration.affected_plugins.len(),
+    preview.configuration.missing_plugins
   );
-
-  // Install resolves and installs the base dependency first.
-  plan_and_execute(
-    &manager,
-    Request::Install {
-      id: "demo".into(),
-      version: Some("1.0.0".into()),
-    },
-    &mut view,
-  )?;
-  plan_and_execute(
-    &manager,
-    Request::Activate {
-      id: "demo".into(),
-      version: Some("1.0.0".into()),
-    },
-    &mut view,
-  )?;
-  let read = manager.read_config("demo")?;
-  println!("read config (redacted): {}", serde_json::to_string(&read)?);
-
-  // Configuration changes are planned and approved like any other operation.
-  plan_and_execute(
-    &manager,
-    Request::Configure {
-      id: "demo".into(),
-      edits: vec![ConfigEdit::set(
-        ConfigPath::key("port"),
-        Value::Integer(9090),
-      )],
-    },
-    &mut view,
-  )?;
-  // Direct writes use the same store and validation; the result is redacted.
-  let written = manager.write_config(
-    "demo",
-    &[ConfigEdit::set(
-      ConfigPath::key("token"),
-      Value::String("updated-secret".into()),
-    )],
-  )?;
+  let fingerprint = preview.fingerprint.clone();
+  view.previews.push(preview);
+  let handle = manager.execute(request, Some(fingerprint))?;
+  let result = poll(&handle)?;
   println!(
-    "write config (redacted): {}",
-    serde_json::to_string(&written)?
+    "install outcome {:?} revision {}",
+    result.outcome, result.revision
   );
-  // The saved file still contains the user's comment and the new value; the
-  // example does not print it because it holds the secret token.
-  let saved = fs::read_to_string(config_dir.join(format!("demo.{}", format.extension())))?;
-  println!(
-    "saved config retains the user comment: {}",
-    saved.contains("user comment")
-  );
-
-  plan_and_execute(&manager, Request::Update { id: "demo".into() }, &mut view)?;
-  plan_and_execute(&manager, Request::Rollback { id: "demo".into() }, &mut view)?;
-  view.snapshots = manager.list()?;
-  for snapshot in &view.snapshots {
-    println!("snapshot: {snapshot:?}");
+  for outcome in &result.plugin_outcomes {
+    println!(
+      "  plugin {} {:?} {:?}",
+      outcome.plugin_id, outcome.action, outcome.status
+    );
   }
-  plan_and_execute(
-    &manager,
+  view.results.push(result);
+
+  println!("== provider selection and enablement ==");
+  // The builtin provider is effective after install; switch to the dynamic
+  // provider supplied by the installed package.
+  let dynamic = ProviderId::dynamic(ArtifactId::new("demo")?, PluginId::parse("demo.alpha")?);
+  let result = poll(&manager.execute(
+    Request::SelectProvider {
+      plugin_id: PluginId::parse("demo.alpha")?,
+      provider: dynamic.clone(),
+    },
+    None,
+  )?)?;
+  println!("select provider outcome {:?}", result.outcome);
+  view.results.push(result);
+  let result = poll(&manager.execute(
+    Request::DisablePlugin {
+      plugin_id: PluginId::parse("demo.alpha")?,
+    },
+    None,
+  )?)?;
+  println!("disable outcome {:?}", result.outcome);
+  view.results.push(result);
+  let result = poll(&manager.execute(
+    Request::EnablePlugin {
+      plugin_id: PluginId::parse("demo.alpha")?,
+    },
+    None,
+  )?)?;
+  println!("enable outcome {:?}", result.outcome);
+  view.results.push(result);
+
+  println!("== configuration apply and save ==");
+  let mut candidate = manager.compose_configuration()?;
+  let diff = candidate.apply_raw(RawEdit {
+    file: config_root.clone(),
+    text: r#"{"demo.alpha": {"label": "demo-edited"}}"#.into(),
+    revealed: false,
+  })?;
+  println!(
+    "configuration diff changed={} changes={}",
+    diff.changed,
+    diff.changes.len()
+  );
+  println!(
+    "validation diagnostics: {:?}",
+    manager.validate_configuration(&candidate)
+  );
+  let handle = manager.apply_configuration(&candidate)?;
+  let result = poll(&handle)?;
+  println!("apply outcome {:?}", result.outcome);
+  view.results.push(result);
+  println!("status before save: {:?}", manager.configuration_status());
+  manager.save_configuration(&mut candidate)?;
+  println!("status after save: {:?}", manager.configuration_status());
+
+  println!("== update, rollback, and uninstall ==");
+  let result = poll(&manager.execute(Request::Update { id: "demo".into() }, None)?)?;
+  println!(
+    "update outcome {:?} revision {}",
+    result.outcome, result.revision
+  );
+  view.results.push(result);
+  let result = poll(&manager.execute(Request::Rollback { id: "demo".into() }, None)?)?;
+  println!(
+    "rollback outcome {:?} revision {}",
+    result.outcome, result.revision
+  );
+  view.results.push(result);
+  let result = poll(&manager.execute(
     Request::Uninstall {
       id: "demo".into(),
-      cascade: false,
+      cascade: true,
     },
-    &mut view,
-  )?;
-  plan_and_execute(
-    &manager,
-    Request::Uninstall {
-      id: "base".into(),
-      cascade: false,
-    },
-    &mut view,
-  )?;
-  view.snapshots = manager.list()?;
+    None,
+  )?)?;
+  println!(
+    "uninstall outcome {:?} revision {}",
+    result.outcome, result.revision
+  );
+  view.results.push(result);
+
+  println!("== views ==");
+  view.plugins = manager.plugin_views();
+  view.artifacts = manager.artifact_views();
+  view.packages = manager.package_views()?;
+  view.chains = manager.declaration_chains();
+  view.diagnostics = manager.diagnostics();
   view.history = manager.history();
+  view.configuration = manager.configuration_view();
+  view.configuration_status = manager.configuration_status();
+  view.events = sink.events();
+  println!("plugins: {}", serde_json::to_string(&view.plugins)?);
+  println!("artifacts: {}", serde_json::to_string(&view.artifacts)?);
+  println!("packages: {}", serde_json::to_string(&view.packages)?);
   println!("history: {}", serde_json::to_string(&view.history)?);
-  Ok(view)
+  println!("events: {}", serde_json::to_string(&view.events)?);
+  println!("serializable view model:");
+  println!("{}", serde_json::to_string_pretty(&view)?);
+  Ok(())
 }
 
-fn plan_and_execute(
-  manager: &Manager,
-  request: Request,
-  view: &mut ViewModel,
-) -> Result<(), Box<dyn Error>> {
-  let plan = manager.plan(request)?;
-  println!(
-    "plan {} ({} step(s), warnings: {:?})",
-    plan.id,
-    plan.steps.len(),
-    plan.warnings
-  );
-  println!("steps: {:?}", plan.steps);
-  println!("packages: {:?}", plan.packages);
-  println!("requires confirmations: {:?}", plan.confirmations);
-  // The host would obtain consent here; the example grants every confirmation.
-  let approval = Approval::grant(&plan);
-  println!("approval: {approval:?}");
-  let result = manager.execute(&plan, Some(&approval))?;
-  for event in &result.events {
-    println!("event {} {}: {}", event.code, event.id, event.message);
+/// Poll an operation handle until it completes and return its final result.
+fn poll(
+  handle: &fibrae_manager::OperationHandle,
+) -> Result<fibrae_manager::OperationResult, Box<dyn Error>> {
+  let mut result = handle.result();
+  while handle.state() == OperationState::InProgress {
+    result = handle.poll()?;
   }
-  view.events.extend(result.events);
-  view.history.extend(result.history);
-  view.plans.push(plan);
-  Ok(())
+  assert_eq!(result.outcome, OperationOutcome::Applied);
+  Ok(result)
 }
 
 fn dependency_on_base() -> Vec<Dependency> {
@@ -284,37 +302,24 @@ fn dependency_on_base() -> Vec<Dependency> {
   }]
 }
 
-fn config_schema() -> Schema {
-  Schema::Mapping {
-    fields: vec![
-      Field::new(
-        "port",
-        Schema::Integer {
-          min: Some(1),
-          max: Some(65535),
-        },
-      )
-      .required(),
-      Field::new(
-        "token",
-        Schema::String {
+fn plugin_id(id: &str) -> Result<PluginId, Box<dyn Error>> {
+  Ok(PluginId::parse(id)?)
+}
+
+fn behavior_schema() -> PluginSchema {
+  PluginSchema::new(
+    vec![
+      FieldSchema::new(
+        "label",
+        ValueSchema::String {
           min_len: None,
           max_len: None,
         },
       )
-      .required()
-      .secret(),
-      Field::new(
-        "display_name",
-        Schema::String {
-          min_len: None,
-          max_len: None,
-        },
-      )
-      .protected(),
+      .with_default(Value::String("default".into())),
     ],
-    additional: AdditionalFields::Deny,
-  }
+    AdditionalFields::Allow,
+  )
 }
 
 fn manifest(
@@ -323,17 +328,15 @@ fn manifest(
   dependencies: Option<Vec<Dependency>>,
 ) -> Result<Manifest, Box<dyn Error>> {
   Ok(Manifest {
-    schema_version: 1,
+    schema_version: SCHEMA_VERSION,
     id: id.into(),
     version: version.parse()?,
     abi: AbiDescriptor {
       version: AbiDescriptor::CURRENT,
-      interface: "fibrae.example".into(),
+      interface: "fibrae.fixture".into(),
       target: std::env::consts::ARCH.into(),
       pointer_width: usize::BITS as u16,
     },
-    entries: vec!["entry".into()],
-    capabilities: vec!["example".into()],
     dependencies: dependencies.unwrap_or_default(),
     conflicts: Vec::new(),
     payload: Payload {
@@ -345,33 +348,16 @@ fn manifest(
       display_name: Some(format!("Example {id}")),
       description: Some("Headless manager example".into()),
     },
-    config: (id == "demo").then(config_schema),
+    plugins: vec![PluginManifest {
+      id: plugin_id(&format!("{id}.alpha"))?,
+      node_kind: NodeKind::Singleton,
+      provider_entry: "fibrae_provider_v1_alpha".into(),
+      schema: behavior_schema(),
+      dependencies: Vec::new(),
+      conflicts: Vec::new(),
+      update_mode: UpdateMode::Reload,
+    }],
   })
-}
-
-struct ExampleLifecycle {
-  host: Arc<ArtifactHost>,
-}
-
-struct ExampleActive {
-  lease: fibrae_artifacts::ArtifactLease,
-}
-
-impl ActivePlugin for ExampleActive {
-  fn deactivate(self: Box<Self>) -> Result<(), ManagerError> {
-    self.lease.release();
-    Ok(())
-  }
-}
-
-impl PluginLifecycle for ExampleLifecycle {
-  fn activate(&self, request: ActivationRequest) -> Result<Box<dyn ActivePlugin>, ManagerError> {
-    let lease = self
-      .host
-      .acquire(&request.id)
-      .map_err(|error| ManagerError::Artifact(error.to_string()))?;
-    Ok(Box::new(ExampleActive { lease }))
-  }
 }
 
 fn write_package(
@@ -438,4 +424,262 @@ fn fixture_path() -> PathBuf {
     .unwrap_or_else(|| {
       panic!("artifact fixture not built; run cargo build -p fibrae-artifacts-test-fixture")
     })
+}
+
+// --- built-in provider --------------------------------------------------
+
+struct DemoProvider;
+
+struct DemoInstance;
+
+impl Provider for DemoProvider {
+  fn load(
+    &self,
+    _config: GenericValue,
+    _host: &ProviderHost,
+  ) -> Result<Box<dyn ProviderInstance>, ProviderError> {
+    Ok(Box::new(DemoInstance))
+  }
+}
+
+impl ProviderInstance for DemoInstance {
+  fn configure(&mut self, _config: GenericValue) -> Result<(), ProviderError> {
+    Ok(())
+  }
+
+  fn reload(&mut self, _config: GenericValue) -> Result<(), ProviderError> {
+    Ok(())
+  }
+
+  fn observe(&mut self) -> ProviderObservation {
+    ProviderObservation::idle("ready")
+  }
+
+  fn release(&mut self) -> Result<(), ProviderError> {
+    Ok(())
+  }
+}
+
+fn builtin_alpha() -> Result<BuiltinArtifact, Box<dyn Error>> {
+  Ok(BuiltinArtifact {
+    id: ArtifactId::new("builtin-demo")?,
+    version: "1.0.0".parse()?,
+    plugins: vec![BuiltinPlugin {
+      id: plugin_id("demo.alpha")?,
+      node_kind: NodeKind::Singleton,
+      schema: behavior_schema(),
+      dependencies: Vec::new(),
+      conflicts: Vec::new(),
+      update_mode: UpdateMode::InPlace,
+      provider: Arc::new(DemoProvider),
+    }],
+  })
+}
+
+// --- a minimal JSON configuration format --------------------------------
+
+/// A tiny JSON configuration format for the example: a top-level object whose
+/// keys are plugin IDs and whose values are field maps for singleton nodes.
+struct JsonFormat;
+
+struct JsonCandidate {
+  roots: Vec<PathBuf>,
+  registry: PluginRegistry,
+  composition: Composition,
+  files: std::collections::BTreeMap<PathBuf, String>,
+}
+
+impl ConfigurationFormat for JsonFormat {
+  fn compose(
+    &self,
+    roots: &[PathBuf],
+    registry: &PluginRegistry,
+  ) -> Result<Box<dyn ConfigurationCandidate>, ConfigError> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut source_files = Vec::new();
+    let mut nodes = Vec::new();
+    let mut order = 0usize;
+    for (root_index, root) in roots.iter().enumerate() {
+      let text = fs::read_to_string(root).map_err(|error| ConfigError::Io(error.to_string()))?;
+      source_files.push(fibrae_config::SourceFile {
+        path: root.clone(),
+        content: text.clone(),
+        root_index,
+        include_site: None,
+      });
+      parse_nodes(&text, root, &mut nodes, &mut order)?;
+      files.insert(root.clone(), text);
+    }
+    let composition = compose(
+      registry,
+      SourceSet {
+        roots: roots.to_vec(),
+        files: source_files,
+      },
+      nodes,
+    );
+    Ok(Box::new(JsonCandidate {
+      roots: roots.to_vec(),
+      registry: registry.clone(),
+      composition,
+      files,
+    }))
+  }
+}
+
+impl ConfigurationCandidate for JsonCandidate {
+  fn composition(&self) -> &Composition {
+    &self.composition
+  }
+
+  fn roots(&self) -> &[PathBuf] {
+    &self.roots
+  }
+
+  fn recompose(&mut self) -> Result<(), ConfigError> {
+    let mut nodes = Vec::new();
+    let mut order = 0usize;
+    let mut source_files = Vec::new();
+    for (root_index, root) in self.roots.iter().enumerate() {
+      let text = self
+        .files
+        .get(root)
+        .cloned()
+        .ok_or_else(|| ConfigError::NotFound(fibrae_config::ConfigPath::empty()))?;
+      source_files.push(fibrae_config::SourceFile {
+        path: root.clone(),
+        content: text.clone(),
+        root_index,
+        include_site: None,
+      });
+      parse_nodes(&text, root, &mut nodes, &mut order)?;
+    }
+    self.composition = compose(
+      &self.registry,
+      SourceSet {
+        roots: self.roots.clone(),
+        files: source_files,
+      },
+      nodes,
+    );
+    Ok(())
+  }
+
+  fn apply_structured(&mut self, _edit: StructuredEdit) -> Result<SemanticDiff, ConfigError> {
+    Err(ConfigError::Unsupported(
+      "the example JSON format supports raw edits only".into(),
+    ))
+  }
+
+  fn apply_raw(&mut self, edit: RawEdit) -> Result<SemanticDiff, ConfigError> {
+    let previous = self.composition.clone();
+    let mut files = self.files.clone();
+    files.insert(edit.file.clone(), edit.text.clone());
+    let mut nodes = Vec::new();
+    let mut order = 0usize;
+    let mut source_files = Vec::new();
+    for (root_index, root) in self.roots.iter().enumerate() {
+      let text = files
+        .get(root)
+        .cloned()
+        .ok_or_else(|| ConfigError::NotFound(fibrae_config::ConfigPath::empty()))?;
+      source_files.push(fibrae_config::SourceFile {
+        path: root.clone(),
+        content: text.clone(),
+        root_index,
+        include_site: None,
+      });
+      parse_nodes(&text, root, &mut nodes, &mut order)?;
+    }
+    let composition = compose(
+      &self.registry,
+      SourceSet {
+        roots: self.roots.clone(),
+        files: source_files,
+      },
+      nodes,
+    );
+    let diff = previous.semantic_diff(&composition);
+    self.composition = composition;
+    self.files = files;
+    Ok(diff)
+  }
+
+  fn read_raw(&self, file: &Path, _reveal: bool) -> Result<String, ConfigError> {
+    self
+      .files
+      .get(file)
+      .cloned()
+      .ok_or_else(|| ConfigError::NotFound(fibrae_config::ConfigPath::empty()))
+  }
+
+  fn save(&mut self) -> Result<(), ConfigError> {
+    for (root, text) in &self.files {
+      fs::write(root, text).map_err(|error| ConfigError::Io(error.to_string()))?;
+    }
+    Ok(())
+  }
+}
+
+fn parse_nodes(
+  text: &str,
+  file: &Path,
+  nodes: &mut Vec<fibrae_config::ParsedNode>,
+  order: &mut usize,
+) -> Result<(), ConfigError> {
+  let value: serde_json::Value =
+    serde_json::from_str(text).map_err(|error| ConfigError::Parse(error.to_string()))?;
+  let Some(object) = value.as_object() else {
+    return Err(ConfigError::Parse("configuration must be an object".into()));
+  };
+  for (name, value) in object {
+    let segments: Vec<String> = name.split('.').map(str::to_owned).collect();
+    let Some(node_name) = segments.last().cloned() else {
+      continue;
+    };
+    let properties = match value {
+      serde_json::Value::Object(fields) => fields
+        .iter()
+        .map(|(key, value)| fibrae_config::ParsedProperty {
+          name: key.clone(),
+          value: json_value(value),
+          file: file.to_path_buf(),
+          span: fibrae_config::Span { start: 0, end: 0 },
+        })
+        .collect(),
+      other => vec![fibrae_config::ParsedProperty {
+        name: "value".into(),
+        value: json_value(other),
+        file: file.to_path_buf(),
+        span: fibrae_config::Span { start: 0, end: 0 },
+      }],
+    };
+    nodes.push(fibrae_config::ParsedNode {
+      name: node_name,
+      path: segments,
+      args: Vec::new(),
+      properties,
+      children: Vec::new(),
+      file: file.to_path_buf(),
+      span: fibrae_config::Span { start: 0, end: 0 },
+      order: *order,
+    });
+    *order += 1;
+  }
+  Ok(())
+}
+
+fn json_value(value: &serde_json::Value) -> Value {
+  match value {
+    serde_json::Value::Null => Value::Null,
+    serde_json::Value::Bool(flag) => Value::Bool(*flag),
+    serde_json::Value::Number(number) => number.as_i64().map_or(Value::Null, Value::Integer),
+    serde_json::Value::String(text) => Value::String(text.clone()),
+    serde_json::Value::Array(items) => Value::Sequence(items.iter().map(json_value).collect()),
+    serde_json::Value::Object(fields) => Value::Mapping(fibrae_config::Mapping::from_pairs(
+      fields
+        .iter()
+        .map(|(key, value)| (key.clone(), json_value(value))),
+    )),
+  }
 }

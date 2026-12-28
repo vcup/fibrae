@@ -11,11 +11,14 @@ use std::sync::Arc;
 
 use fibrae_abi::AbiDescriptor;
 use fibrae_artifacts::{ArtifactHost, TrustPolicy as HostTrustPolicy};
-use fibrae_distribution::{
-  Dependency, Manifest, Metadata, Payload, Sources, TrustPolicy, digest_bytes,
-  generate_signing_key, sign_manifest, trusted_key_from_pkcs8,
+use fibrae_config::{
+  AdditionalFields, FieldSchema, NodeKind, PluginId, PluginSchema, UpdateMode, Value, ValueSchema,
 };
-use fibrae_manager::{Manager, ManagerConfig, ManagerError, PluginLifecycle, Request};
+use fibrae_distribution::{
+  Dependency, Manifest, Metadata, Payload, PluginManifest, SCHEMA_VERSION, Sources, TrustPolicy,
+  digest_bytes, generate_signing_key, sign_manifest, trusted_key_from_pkcs8,
+};
+use fibrae_manager::{Manager, ManagerConfig, Request};
 
 fn fixture_path() -> PathBuf {
   let mut target_dir = std::env::current_exe().expect("current exe");
@@ -73,7 +76,7 @@ fn fixture_path() -> PathBuf {
 fn abi() -> AbiDescriptor {
   AbiDescriptor {
     version: AbiDescriptor::CURRENT,
-    interface: "fibrae.test".into(),
+    interface: "fibrae.fixture".into(),
     target: std::env::consts::ARCH.into(),
     pointer_width: usize::BITS as u16,
   }
@@ -81,12 +84,10 @@ fn abi() -> AbiDescriptor {
 
 fn manifest(id: &str, version: &str) -> Manifest {
   Manifest {
-    schema_version: 1,
+    schema_version: SCHEMA_VERSION,
     id: id.into(),
     version: version.parse().expect("version"),
     abi: abi(),
-    entries: vec!["entry".into()],
-    capabilities: vec!["cap".into()],
     dependencies: Vec::new(),
     conflicts: Vec::new(),
     payload: Payload {
@@ -95,7 +96,27 @@ fn manifest(id: &str, version: &str) -> Manifest {
       size: 0,
     },
     metadata: Metadata::default(),
-    config: None,
+    plugins: vec![PluginManifest {
+      id: PluginId::parse(&format!("{id}.alpha")).expect("plugin id"),
+      node_kind: NodeKind::Singleton,
+      provider_entry: "fibrae_provider_v1_alpha".into(),
+      schema: PluginSchema::new(
+        vec![
+          FieldSchema::new(
+            "label",
+            ValueSchema::String {
+              min_len: None,
+              max_len: None,
+            },
+          )
+          .with_default(Value::String("default".into())),
+        ],
+        AdditionalFields::Allow,
+      ),
+      dependencies: Vec::new(),
+      conflicts: Vec::new(),
+      update_mode: UpdateMode::Reload,
+    }],
   }
 }
 
@@ -114,44 +135,19 @@ fn write_package(directory: &Path, manifest: &mut Manifest, key: &[u8]) {
   .expect("signature");
 }
 
-struct HostLifecycle {
-  host: Arc<ArtifactHost>,
-}
-
-impl PluginLifecycle for HostLifecycle {
-  fn activate(
-    &self,
-    request: fibrae_manager::ActivationRequest,
-  ) -> Result<Box<dyn fibrae_manager::ActivePlugin>, ManagerError> {
-    let lease = self
-      .host
-      .acquire(&request.id)
-      .map_err(|error| ManagerError::Artifact(error.to_string()))?;
-    Ok(Box::new(LeasePlugin { lease }))
-  }
-}
-
-struct LeasePlugin {
-  lease: fibrae_artifacts::ArtifactLease,
-}
-
-impl fibrae_manager::ActivePlugin for LeasePlugin {
-  fn deactivate(self: Box<Self>) -> Result<(), ManagerError> {
-    self.lease.release();
-    Ok(())
-  }
-}
-
-fn open(root: &Path, host: &Arc<ArtifactHost>, trust: TrustPolicy, sources: Sources) -> Manager {
+fn open(root: &Path, host: &Arc<ArtifactHost>, trust: TrustPolicy, directory: PathBuf) -> Manager {
   Manager::open(ManagerConfig {
     root: root.to_path_buf(),
     host: Arc::clone(host),
     trust,
-    sources,
-    lifecycle: Arc::new(HostLifecycle {
-      host: Arc::clone(host),
-    }),
+    sources: Sources {
+      directories: vec![directory],
+      registries: Vec::new(),
+      fetcher: None,
+    },
     config: None,
+    builtins: Vec::new(),
+    kernel: None,
     events: None,
   })
   .expect("manager")
@@ -174,7 +170,7 @@ fn failed_verification_never_initializes_native_code() {
   unsafe { std::env::set_var("FIBRAE_ARTIFACT_EVENT_LOG", &log) };
   let key = generate_signing_key().expect("key");
   let trusted = trusted_key_from_pkcs8(&key, Some("test".into())).expect("trusted");
-  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::default()));
+  let host = Arc::new(ArtifactHost::new(HostTrustPolicy::local_same_user()));
 
   // Untrusted signer.
   let untrusted_dir = directory.path().join("untrusted");
@@ -185,20 +181,16 @@ fn failed_verification_never_initializes_native_code() {
     &directory.path().join("state-untrusted"),
     &host,
     TrustPolicy::signed(vec![trusted_key_from_pkcs8(&other, None).expect("other")]),
-    Sources {
-      directories: vec![untrusted_dir],
-      registries: Vec::new(),
-      fetcher: None,
-    },
+    untrusted_dir,
   );
-  let plan = manager
-    .plan(Request::Install {
-      id: "untrusted".into(),
-      version: None,
-    })
-    .expect("plan");
   let error = manager
-    .execute(&plan, Some(&fibrae_manager::Approval::grant(&plan)))
+    .execute(
+      Request::Install {
+        id: "untrusted".into(),
+        version: None,
+      },
+      None,
+    )
     .expect_err("untrusted");
   assert_eq!(error.code(), "policy_denied");
   assert!(host.artifact_ids().is_empty());
@@ -212,22 +204,19 @@ fn failed_verification_never_initializes_native_code() {
     &directory.path().join("state-bad-signature"),
     &host,
     TrustPolicy::signed(vec![trusted.clone()]),
-    Sources {
-      directories: vec![bad_sig_dir],
-      registries: Vec::new(),
-      fetcher: None,
-    },
+    bad_sig_dir,
   );
-  let plan = manager
-    .plan(Request::Install {
-      id: "bad-signature".into(),
-      version: None,
-    })
-    .expect("plan");
   let error = manager
-    .execute(&plan, Some(&fibrae_manager::Approval::grant(&plan)))
+    .execute(
+      Request::Install {
+        id: "bad-signature".into(),
+        version: None,
+      },
+      None,
+    )
     .expect_err("bad signature");
   assert_eq!(error.code(), "policy_denied");
+  assert!(host.artifact_ids().is_empty());
 
   // Tampered payload: the digest no longer matches the signed manifest.
   let tampered_dir = directory.path().join("tampered");
@@ -238,22 +227,19 @@ fn failed_verification_never_initializes_native_code() {
     &directory.path().join("state-tampered"),
     &host,
     TrustPolicy::signed(vec![trusted.clone()]),
-    Sources {
-      directories: vec![tampered_dir],
-      registries: Vec::new(),
-      fetcher: None,
-    },
+    tampered_dir,
   );
-  let plan = manager
-    .plan(Request::Install {
-      id: "tampered".into(),
-      version: None,
-    })
-    .expect("plan");
   let error = manager
-    .execute(&plan, Some(&fibrae_manager::Approval::grant(&plan)))
+    .execute(
+      Request::Install {
+        id: "tampered".into(),
+        version: None,
+      },
+      None,
+    )
     .expect_err("tampered");
   assert_eq!(error.code(), "policy_denied");
+  assert!(host.artifact_ids().is_empty());
 
   // Missing dependency.
   let missing_dir = directory.path().join("missing");
@@ -267,19 +253,16 @@ fn failed_verification_never_initializes_native_code() {
     &directory.path().join("state-missing"),
     &host,
     TrustPolicy::signed(vec![trusted.clone()]),
-    Sources {
-      directories: vec![missing_dir],
-      registries: Vec::new(),
-      fetcher: None,
-    },
+    missing_dir,
   );
   let error = manager
-    .plan(Request::Install {
+    .preview(&Request::Install {
       id: "missing".into(),
       version: None,
     })
     .expect_err("missing dependency");
   assert_eq!(error.code(), "dependency_missing");
+  assert!(host.artifact_ids().is_empty());
 
   // ABI mismatch.
   let abi_dir = directory.path().join("abi");
@@ -290,17 +273,16 @@ fn failed_verification_never_initializes_native_code() {
     &directory.path().join("state-abi"),
     &host,
     TrustPolicy::signed(vec![trusted]),
-    Sources {
-      directories: vec![abi_dir],
-      registries: Vec::new(),
-      fetcher: None,
-    },
+    abi_dir,
   );
   let error = manager
-    .plan(Request::Install {
-      id: "wrong-abi".into(),
-      version: None,
-    })
+    .execute(
+      Request::Install {
+        id: "wrong-abi".into(),
+        version: None,
+      },
+      None,
+    )
     .expect_err("abi mismatch");
   assert_eq!(error.code(), "abi_mismatch");
 

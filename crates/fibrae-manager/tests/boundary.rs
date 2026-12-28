@@ -1,12 +1,13 @@
-//! Dependency-boundary tests.
+//! Dependency-boundary and vocabulary tests.
 //!
 //! The normal dependency closure is asserted against cargo metadata, so a new
-//! dependency cannot slip in without an explicit review.
+//! dependency cannot slip in without an explicit review. The public surface,
+//! tests, examples, and docs are scanned for retired lifecycle vocabulary.
 
 #![expect(clippy::expect_used, reason = "boundary tests assert on manifest data")]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -115,6 +116,7 @@ fn normal_dependencies_are_the_reviewed_set() {
       "fibrae-artifacts".to_owned(),
       "fibrae-config".to_owned(),
       "fibrae-distribution".to_owned(),
+      "fibrae-loader".to_owned(),
       "semver".to_owned(),
       "serde".to_owned(),
       "serde_json".to_owned()
@@ -142,10 +144,80 @@ fn dependency_closure_has_no_forbidden_crate() {
     "reqwest",
     "ureq",
     "git2",
+    "notify",
+    "fibrae-watcher",
   ] {
     assert!(
       !closure.contains(forbidden),
       "{CRATE} dependency closure contains forbidden crate {forbidden}"
     );
   }
+}
+
+fn source_files(directory: &Path, out: &mut Vec<PathBuf>) {
+  let Ok(entries) = std::fs::read_dir(directory) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    if path.is_dir() {
+      source_files(&path, out);
+    } else if matches!(
+      path.extension().and_then(|extension| extension.to_str()),
+      Some("rs" | "md")
+    ) {
+      out.push(path);
+    }
+  }
+}
+
+fn retired_vocabulary() -> BTreeSet<&'static str> {
+  BTreeSet::from([
+    "plan",
+    "plans",
+    "approval",
+    "approvals",
+    "confirmation",
+    "confirmations",
+    "lease",
+    "leases",
+    "generation",
+    "generations",
+    "capability",
+    "capabilities",
+  ])
+}
+
+#[test]
+fn retired_lifecycle_vocabulary_is_absent() {
+  let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+  let mut files = Vec::new();
+  for directory in ["src", "tests", "examples"] {
+    source_files(&root.join(directory), &mut files);
+  }
+  files.push(root.join("README.md"));
+  files.retain(|path| path.file_name().and_then(|name| name.to_str()) != Some("boundary.rs"));
+  files.sort();
+  assert!(!files.is_empty(), "no manager files found to scan");
+  let words = retired_vocabulary();
+  let mut hits = Vec::new();
+  for file in &files {
+    let Ok(text) = std::fs::read_to_string(file) else {
+      continue;
+    };
+    for (index, line) in text.lines().enumerate() {
+      for token in line.split(|character: char| !(character.is_alphanumeric() || character == '_'))
+      {
+        let lower = token.to_ascii_lowercase();
+        if words.contains(lower.as_str()) {
+          hits.push(format!("{}:{}: {token}", file.display(), index + 1));
+        }
+      }
+    }
+  }
+  assert!(
+    hits.is_empty(),
+    "retired lifecycle vocabulary in manager files:\n{}",
+    hits.join("\n")
+  );
 }
