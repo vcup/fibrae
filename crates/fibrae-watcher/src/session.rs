@@ -261,11 +261,6 @@ impl ConfigSession {
     FileWatcher::new(&self.watched_paths())
   }
 
-  /// Start a watcher with an explicit debounce window.
-  pub fn watcher_with_debounce(&self, debounce: Duration) -> notify::Result<FileWatcher> {
-    FileWatcher::with_debounce(&self.watched_paths(), debounce)
-  }
-
   /// Handle one change notification.
   ///
   /// An empty notification does nothing. Otherwise the configuration is
@@ -306,11 +301,6 @@ impl ConfigSession {
     Ok(SessionOutcome::Applied)
   }
 
-  /// Handle one change notification (alias for [`Self::handle_change`]).
-  pub fn notify(&mut self, change: &Change) -> Result<SessionOutcome, SessionError> {
-    self.handle_change(change)
-  }
-
   /// Wait for the watcher's next change and handle it.
   ///
   /// Returns `Ok(None)` when nothing changed before the timeout. Otherwise the
@@ -328,19 +318,5 @@ impl ConfigSession {
       return Ok(None);
     };
     self.handle_change(&change).map(Some)
-  }
-
-  /// Re-read the configuration files and handle a change naming the roots.
-  ///
-  /// This is the seam for a host that learns about changes from another
-  /// source.
-  pub fn refresh(&mut self) -> Result<SessionOutcome, SessionError> {
-    let change = Change::rescan(self.roots.clone());
-    self.handle_change(&change)
-  }
-
-  /// Whether `path` is one of the session's roots.
-  pub fn is_root(&self, path: &Path) -> bool {
-    self.roots.iter().any(|root| root == path)
   }
 }

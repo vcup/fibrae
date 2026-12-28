@@ -299,6 +299,32 @@ fn watched_paths_cover_roots_and_include_directories() {
 }
 
 #[test]
+fn injected_change_kinds_are_all_recomposed() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let root = dir.path().join("config.conf");
+  write(&root, "name = alpha\nport = 1\n");
+  let log: AppliedLog = Rc::new(RefCell::new(Vec::new()));
+  let mut session = start(&root, recorder(&log));
+  let changes = [
+    Change::created(root.clone()),
+    Change::modified(root.clone()),
+    Change::deleted(root.clone()),
+    Change::renamed(root.clone(), dir.path().join("moved.conf")),
+    Change::rescan([root.clone()]),
+  ];
+  for (index, change) in changes.iter().enumerate() {
+    let port = index as i64 + 2;
+    write(&root, &format!("name = alpha\nport = {port}\n"));
+    let outcome = session
+      .handle_change(change)
+      .expect("every injected change is recomposed");
+    assert_eq!(outcome, SessionOutcome::Applied, "{change:?}");
+    assert_eq!(effective(session.composition()), ("alpha".to_owned(), port));
+  }
+  assert_eq!(log.borrow().len(), changes.len());
+}
+
+#[test]
 fn an_invalid_initial_configuration_is_rejected() {
   let dir = tempfile::tempdir().expect("tempdir");
   let root = dir.path().join("config.conf");
