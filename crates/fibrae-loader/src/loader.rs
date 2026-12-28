@@ -148,10 +148,6 @@ impl Loader {
       registry: PluginRegistry::default(),
     };
     loader.rebuild_candidates();
-    let plugin_ids: Vec<PluginId> = loader.plugins.keys().cloned().collect();
-    for plugin_id in &plugin_ids {
-      loader.resolve_effective(plugin_id);
-    }
     loader.rebuild_registry();
     loader
   }
@@ -215,10 +211,6 @@ impl Loader {
     self.artifact_errors.remove(&key.0);
     self.dynamics.insert(key, registration);
     self.rebuild_candidates();
-    let plugin_ids: Vec<PluginId> = self.plugins.keys().cloned().collect();
-    for plugin_id in &plugin_ids {
-      self.resolve_effective(plugin_id);
-    }
     let diagnostics = self.rebuild_registry();
     for diagnostic in &diagnostics {
       self.diagnostics.push(diagnostic.clone());
@@ -228,6 +220,30 @@ impl Loader {
 
   /// Remove a dynamic artifact registration and release its providers.
   pub fn remove_dynamic_artifact(&mut self, id: &ArtifactId) -> UnloadStatus {
+    let (outcomes, mut diagnostics) = self.release_artifact_providers(id);
+    self.rebuild_candidates();
+    let plugin_ids: Vec<PluginId> = self.plugins.keys().cloned().collect();
+    for plugin_id in &plugin_ids {
+      self.resolve_effective(plugin_id, true);
+    }
+    for diagnostic in self.rebuild_registry() {
+      self.diagnostics.push(diagnostic.clone());
+      diagnostics.push(diagnostic);
+    }
+    self.prune_unused_plugins();
+    UnloadStatus {
+      artifact: id.clone(),
+      code_handles: self.host.handles(id),
+      reloads_in_progress: self.reloads_in_progress_for(id),
+      outcomes,
+      diagnostics,
+    }
+  }
+
+  fn release_artifact_providers(
+    &mut self,
+    id: &ArtifactId,
+  ) -> (Vec<PluginOutcome>, Vec<LoaderDiagnostic>) {
     let keys: Vec<(ArtifactId, Version)> = self
       .dynamics
       .keys()
@@ -235,7 +251,7 @@ impl Loader {
       .cloned()
       .collect();
     let mut outcomes = Vec::new();
-    let mut diagnostics = Vec::new();
+    let diagnostics = Vec::new();
     for key in keys {
       if let Some(registration) = self.dynamics.remove(&key) {
         for plugin in &registration.manifest.plugins {
@@ -255,76 +271,62 @@ impl Loader {
         }
       }
     }
-    self.rebuild_candidates();
-    let plugin_ids: Vec<PluginId> = self.plugins.keys().cloned().collect();
-    for plugin_id in &plugin_ids {
-      self.resolve_effective(plugin_id);
-    }
-    diagnostics.extend(self.rebuild_registry());
-    for diagnostic in &diagnostics {
-      self.diagnostics.push(diagnostic.clone());
-    }
-    self.prune_unused_plugins();
-    UnloadStatus {
-      artifact: id.clone(),
-      code_handles: self.host.handles(id),
-      reloads_in_progress: self.reloads_in_progress_for(id),
-      outcomes,
-      diagnostics,
-    }
+    (outcomes, diagnostics)
   }
 
   /// Unload every loaded provider supplied by an artifact and report whether
   /// its code can be removed.
   pub fn unload_artifact(&mut self, id: &ArtifactId) -> UnloadStatus {
-    let plugin_ids: Vec<PluginId> = self
+    let reloading: Vec<PluginId> = self
       .plugins
       .iter()
       .filter(|(_, state)| {
         state
-          .loaded
+          .reload
           .as_ref()
-          .is_some_and(|loaded| loaded.provider_id.artifact == *id)
-          || state
-            .retained
-            .iter()
-            .any(|retained| retained.provider_id.artifact == *id)
+          .is_some_and(|reload| !reload.completed)
+          && (state
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.provider_id.artifact == *id)
+            || state
+              .candidates
+              .iter()
+              .any(|candidate| candidate.id.artifact == *id))
       })
       .map(|(plugin_id, _)| plugin_id.clone())
       .collect();
-    let mut outcomes = Vec::new();
     let mut diagnostics = Vec::new();
-    for plugin_id in plugin_ids {
-      let reloading = self
-        .plugins
-        .get(&plugin_id)
-        .and_then(|state| state.reload.as_ref())
-        .is_some_and(|reload| !reload.completed);
-      if reloading {
-        diagnostics.push(LoaderDiagnostic {
-          code: codes::PROVIDER_FAILED.to_owned(),
-          plugin_id: Some(plugin_id.clone()),
-          artifact: Some(id.clone()),
-          message: "a reload is still in progress for this plugin".to_owned(),
-          severity: Severity::Error,
-        });
-        continue;
-      }
-      let outcome = self.release_plugin(&plugin_id);
-      let outcome = self.release_outcome(&plugin_id, outcome, PluginAction::Unloaded);
-      if let Some(state) = self.plugins.get_mut(&plugin_id)
-        && !outcome.recovery_required
-      {
-        state.effective = None;
-        state.status = PluginStatus::NotLoaded {
-          reason: NotLoadedReason::Missing,
-        };
-      }
-      outcomes.push(outcome);
+    for plugin_id in &reloading {
+      diagnostics.push(LoaderDiagnostic {
+        code: codes::PROVIDER_FAILED.to_owned(),
+        plugin_id: Some(plugin_id.clone()),
+        artifact: Some(id.clone()),
+        message: "a reload is still in progress for this plugin".to_owned(),
+        severity: Severity::Error,
+      });
     }
     for diagnostic in &diagnostics {
       self.diagnostics.push(diagnostic.clone());
     }
+    if !reloading.is_empty() {
+      return UnloadStatus {
+        artifact: id.clone(),
+        code_handles: self.host.handles(id),
+        reloads_in_progress: true,
+        outcomes: Vec::new(),
+        diagnostics,
+      };
+    }
+    let (outcomes, mut diagnostics) = self.release_artifact_providers(id);
+    for plugin_id in self.plugins.keys().cloned().collect::<Vec<_>>() {
+      self.resolve_effective(&plugin_id, true);
+    }
+    for diagnostic in self.rebuild_registry() {
+      self.diagnostics.push(diagnostic.clone());
+      diagnostics.push(diagnostic);
+    }
+    self.prune_unused_plugins();
     UnloadStatus {
       artifact: id.clone(),
       code_handles: self.host.handles(id),
@@ -350,8 +352,9 @@ impl Loader {
       .plugins
       .entry(plugin_id.clone())
       .or_insert_with(PluginRuntime::new);
+    let clearing = choice.is_none();
     state.choice = choice;
-    self.resolve_effective(plugin_id);
+    self.resolve_effective(plugin_id, clearing);
     self.rebuild_registry();
   }
 
@@ -367,7 +370,7 @@ impl Loader {
     }
     let plugin_ids: Vec<PluginId> = self.plugins.keys().cloned().collect();
     for plugin_id in &plugin_ids {
-      self.resolve_effective(plugin_id);
+      self.resolve_effective(plugin_id, false);
     }
     let order = self.reconcile_order();
     for plugin_id in order {
@@ -458,7 +461,14 @@ impl Loader {
       .plugins
       .iter()
       .map(|(plugin_id, state)| {
-        let effective_candidate = state.effective.as_ref().and_then(|effective| {
+        let effective = state
+          .effective
+          .clone()
+          .or_else(|| match state.candidates.as_slice() {
+            [only] => Some(only.id.clone()),
+            _ => None,
+          });
+        let effective_candidate = effective.as_ref().and_then(|effective| {
           state
             .candidates
             .iter()
@@ -479,7 +489,7 @@ impl Loader {
                 .map(|candidate| candidate.node_kind)
             }),
           status: state.status,
-          effective_provider: state.effective.clone(),
+          effective_provider: effective,
           candidates: state.candidates.clone(),
           schema: effective_candidate.map(|candidate| candidate.schema.clone()),
           update_mode: effective_candidate.map(|candidate| candidate.update_mode),
@@ -502,10 +512,14 @@ impl Loader {
 
   /// The effective provider for a plugin ID, if one is selected.
   pub fn effective_provider(&self, plugin_id: &PluginId) -> Option<ProviderId> {
-    self
-      .plugins
-      .get(plugin_id)
-      .and_then(|state| state.effective.clone())
+    let state = self.plugins.get(plugin_id)?;
+    if let Some(effective) = &state.effective {
+      return Some(effective.clone());
+    }
+    match state.candidates.as_slice() {
+      [only] => Some(only.id.clone()),
+      _ => None,
+    }
   }
 
   /// The plugin registry describing every known plugin ID.
@@ -740,7 +754,16 @@ impl Loader {
     });
   }
 
-  fn resolve_effective(&mut self, plugin_id: &PluginId) {
+  /// Resolve the effective provider for one plugin.
+  ///
+  /// An explicit choice naming a candidate wins. Otherwise an existing
+  /// effective provider is kept while it remains a candidate, so a new
+  /// candidate never displaces it. Without an existing effective provider a
+  /// sole candidate becomes effective; several candidates with none effective
+  /// stay unresolved and report Conflict. Passing drop_existing re-resolves
+  /// from scratch, used when a choice is cleared or the effective artifact is
+  /// removed.
+  fn resolve_effective(&mut self, plugin_id: &PluginId, drop_existing: bool) {
     let Some(state) = self.plugins.get_mut(plugin_id) else {
       return;
     };
@@ -754,12 +777,13 @@ impl Loader {
       state.effective = Some(choice);
       return;
     }
-    // A loaded provider is never displaced by a new candidate.
-    if let Some(loaded) = state.loaded.as_ref()
-      && has(state, &loaded.provider_id)
-    {
-      state.effective = Some(loaded.provider_id.clone());
-      return;
+    if !drop_existing {
+      // An existing effective provider is never displaced by a new candidate.
+      if let Some(effective) = state.effective.clone()
+        && has(state, &effective)
+      {
+        return;
+      }
     }
     // A sole candidate becomes effective; several with none effective is a
     // conflict.
@@ -1569,35 +1593,19 @@ impl Loader {
   }
 
   fn reloads_in_progress_for(&self, id: &ArtifactId) -> bool {
-    let mut plugin_ids: BTreeSet<PluginId> = BTreeSet::new();
-    for builtin in &self.builtins {
-      if &builtin.id == id {
-        plugin_ids.extend(builtin.plugins.iter().map(|plugin| plugin.id.clone()));
-      }
-    }
-    for (artifact, _) in self.dynamics.keys() {
-      if artifact == id
-        && let Some(registration) = self
-          .dynamics
-          .iter()
-          .find(|((candidate_id, _), _)| candidate_id == id)
-          .map(|(_, registration)| registration)
-      {
-        plugin_ids.extend(
-          registration
-            .manifest
-            .plugins
-            .iter()
-            .map(|plugin| plugin.id.clone()),
-        );
-      }
-    }
-    self.plugins.iter().any(|(plugin_id, state)| {
-      plugin_ids.contains(plugin_id)
-        && state
-          .reload
+    self.plugins.values().any(|state| {
+      state
+        .reload
+        .as_ref()
+        .is_some_and(|reload| !reload.completed)
+        && (state
+          .loaded
           .as_ref()
-          .is_some_and(|reload| !reload.completed)
+          .is_some_and(|loaded| loaded.provider_id.artifact == *id)
+          || state
+            .candidates
+            .iter()
+            .any(|candidate| candidate.id.artifact == *id))
     })
   }
 }
