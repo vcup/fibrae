@@ -985,7 +985,7 @@ impl Loader {
       .get(plugin_id)
       .is_some_and(|state| !state.retained.is_empty())
     {
-      let release = self.release_plugin(plugin_id);
+      let release = self.retry_retained(plugin_id);
       if release.recovery_required {
         let serving = self
           .plugins
@@ -1568,28 +1568,12 @@ impl Loader {
     let mut recovery = false;
     let mut message = None;
     // Retry retained providers first.
-    let retained = std::mem::take(&mut state.retained);
-    let mut still_retained = Vec::new();
-    for mut provider in retained {
-      match provider.instance.release() {
-        Ok(()) => {
-          drop(provider.instance);
-          if let Some(key) = provider.code_key.take() {
-            let outcome = self.release_code_holder(&key);
-            if outcome.recovery_required {
-              recovery = true;
-              message = outcome.message;
-            }
-          }
-        }
-        Err(error) => {
-          recovery = true;
-          message = Some(error.message);
-          still_retained.push(provider);
-        }
-      }
-    }
+    let (retained_outcome, still_retained) = self.release_retained(state.retained);
     state.retained = still_retained;
+    recovery |= retained_outcome.recovery_required;
+    if retained_outcome.message.is_some() {
+      message = retained_outcome.message;
+    }
     if let Some(loaded) = state.loaded.take() {
       let LoadedProvider {
         provider_id,
@@ -1635,6 +1619,64 @@ impl Loader {
       recovery_required: recovery,
       message,
     }
+  }
+
+  /// Retry releasing providers kept from an earlier failed release without
+  /// touching the provider that currently serves the plugin.
+  fn retry_retained(&mut self, plugin_id: &PluginId) -> ReleaseOutcome {
+    let Some(retained) = self
+      .plugins
+      .get_mut(plugin_id)
+      .map(|state| std::mem::take(&mut state.retained))
+    else {
+      return ReleaseOutcome {
+        recovery_required: false,
+        message: None,
+      };
+    };
+    let (outcome, still_retained) = self.release_retained(retained);
+    if let Some(state) = self.plugins.get_mut(plugin_id) {
+      state.retained = still_retained;
+      if !outcome.recovery_required {
+        state.recovery_required = false;
+      }
+    }
+    outcome
+  }
+
+  fn release_retained(
+    &mut self,
+    retained: Vec<LoadedProvider>,
+  ) -> (ReleaseOutcome, Vec<LoadedProvider>) {
+    let mut recovery = false;
+    let mut message = None;
+    let mut still_retained = Vec::new();
+    for mut provider in retained {
+      match provider.instance.release() {
+        Ok(()) => {
+          drop(provider.instance);
+          if let Some(key) = provider.code_key.take() {
+            let outcome = self.release_code_holder(&key);
+            if outcome.recovery_required {
+              recovery = true;
+              message = outcome.message;
+            }
+          }
+        }
+        Err(error) => {
+          recovery = true;
+          message = Some(error.message);
+          still_retained.push(provider);
+        }
+      }
+    }
+    (
+      ReleaseOutcome {
+        recovery_required: recovery,
+        message,
+      },
+      still_retained,
+    )
   }
 
   fn release_outcome(

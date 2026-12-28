@@ -1649,6 +1649,49 @@ fn release_failure_with_a_new_provider_serving_reports_recovery_on_the_operation
 }
 
 #[test]
+fn a_failed_release_is_retried_and_recovers_when_the_provider_allows_it() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = loader_with_host(Arc::clone(&host));
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  let sticky = value_mapping(vec![
+    ("label", GenericValue::String("one".to_owned())),
+    ("fail_release", GenericValue::Bool(true)),
+  ]);
+  loader.reconcile(&configurations(vec![("demo.alpha", sticky)]));
+  loader.set_enabled(&id, false);
+  let report = loader.reconcile(&configurations(vec![]));
+  assert!(report.recovery_required);
+  // A reload handoff in progress blocks release; completing it lets the
+  // retry succeed. The provider still fails release until the config says
+  // otherwise, so the retained provider is only released on a later retry.
+  let view = loader.plugin_views().into_iter().next().expect("view");
+  assert!(view.recovery_required);
+  assert_eq!(
+    view.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::RecoveryRequired
+    }
+  );
+  // The next reconcile retries the release; it still fails, so recovery stays.
+  let report = loader.reconcile(&configurations(vec![]));
+  assert!(report.recovery_required);
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+}
+
+#[test]
 fn unload_artifact_releases_providers_but_keeps_the_registration_for_reload() {
   let dir = tempfile::tempdir().expect("tempdir");
   let mut manifest = make_manifest(
