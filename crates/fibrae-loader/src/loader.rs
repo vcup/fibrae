@@ -240,6 +240,29 @@ impl Loader {
       return conflicts;
     }
     let key = (artifact_id, registration.manifest.version.clone());
+    // Provider identity carries the artifact ID, not its version, so only one
+    // version of an artifact may be registered at a time. A version change is
+    // a removal followed by a registration.
+    let other_version = self
+      .dynamics
+      .keys()
+      .find(|(existing, version)| existing == &key.0 && version != &key.1)
+      .cloned();
+    if let Some((existing, version)) = other_version {
+      let diagnostic = LoaderDiagnostic {
+        code: codes::CONFLICT.to_owned(),
+        plugin_id: None,
+        artifact: Some(existing),
+        message: format!(
+          "artifact is already registered at version {version}; remove it before registering version {}",
+          key.1
+        ),
+        severity: Severity::Error,
+      };
+      self.diagnostics.push(diagnostic.clone());
+      self.reported_diagnostics = self.diagnostics.len();
+      return vec![diagnostic];
+    }
     self.dynamics.insert(key, registration);
     self.rebuild_candidates();
     let diagnostics = self.rebuild_registry();

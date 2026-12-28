@@ -1451,6 +1451,115 @@ fn a_pending_reload_can_be_interrupted_by_disabling_the_plugin() {
 }
 
 #[test]
+fn a_second_version_of_the_same_artifact_is_rejected_until_the_first_is_removed() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut first = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut first);
+  let dir2 = tempfile::tempdir().expect("tempdir");
+  let mut second = make_manifest(
+    "demo",
+    "2.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package2 = write_package(dir2.path(), &mut second);
+  let mut loader = loader_with_host(host());
+  assert!(
+    loader
+      .register_dynamic_artifact(make_registration(&package.directory, &package.key))
+      .is_empty()
+  );
+  let diagnostics =
+    loader.register_dynamic_artifact(make_registration(&package2.directory, &package2.key));
+  assert_eq!(diagnostics.len(), 1);
+  assert_eq!(diagnostics[0].code, fibrae_loader::codes::CONFLICT);
+  // Only the first version's candidate remains.
+  let candidates = loader.candidates(&plugin("demo.alpha"));
+  assert_eq!(candidates.len(), 1);
+  assert_eq!(
+    candidates[0].artifact_version,
+    "1.0.0".parse().expect("version")
+  );
+  // Removing the registration allows the new version.
+  let status = loader.remove_dynamic_artifact(&ArtifactId::new("demo").expect("id"));
+  assert!(status.complete());
+  assert!(
+    loader
+      .register_dynamic_artifact(make_registration(&package2.directory, &package2.key))
+      .is_empty()
+  );
+  assert_eq!(
+    loader.candidates(&plugin("demo.alpha"))[0].artifact_version,
+    "2.0.0".parse().expect("version")
+  );
+}
+
+#[test]
+fn a_candidate_with_a_different_node_kind_is_rejected_at_registration() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let (builtin, _, _) = builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("builtin-demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let mut conflicting = make_manifest(
+    "other",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Dictionary,
+      "fibrae_provider_v1_beta",
+      UpdateMode::Reload,
+    )],
+  );
+  let dir2 = tempfile::tempdir().expect("tempdir");
+  let package2 = write_package(dir2.path(), &mut conflicting);
+  let diagnostics =
+    loader.register_dynamic_artifact(make_registration(&package2.directory, &package2.key));
+  assert_eq!(diagnostics.len(), 1);
+  assert_eq!(diagnostics[0].code, fibrae_loader::codes::CONFLICT);
+  assert!(diagnostics[0].message.contains("declared as both"));
+  // The rejected registration leaves no candidate behind.
+  assert_eq!(loader.candidates(&plugin("demo.alpha")).len(), 1);
+  // The valid package still registers.
+  assert!(
+    loader
+      .register_dynamic_artifact(make_registration(&package.directory, &package.key))
+      .is_empty()
+  );
+  assert_eq!(loader.candidates(&plugin("demo.alpha")).len(), 2);
+}
+
+#[test]
 fn effective_configurations_convert_to_generic_values_and_load_by_default() {
   use fibrae_config::Value;
   use fibrae_loader::{generic_from_config, generic_from_effective};
