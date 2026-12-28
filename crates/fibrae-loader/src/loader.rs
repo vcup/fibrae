@@ -1273,14 +1273,38 @@ impl Loader {
           .plugins
           .get_mut(plugin_id)
           .expect("plugin state exists");
-        // The provider owns the handoff; readiness is observed through poll,
-        // never inferred or timed out here.
-        let observation = ProviderObservation::idle("");
-        let reload = reload_status(plugin_id, &observation, false);
+        // The provider owns the handoff. Observe its readiness once without
+        // waiting; further observation advances through poll.
+        let observation = state
+          .loaded
+          .as_mut()
+          .map(|loaded| loaded.instance.observe())
+          .unwrap_or_else(|| ProviderObservation::idle(""));
+        if observation.failed || observation.restart_required {
+          state.restart_required = observation.restart_required;
+          state.recovery_required = state.recovery_required || observation.recovery_required;
+          state.status = PluginStatus::Loaded;
+          let mut outcome =
+            PluginOutcome::new(plugin_id, PluginAction::Failed, PluginStatus::Loaded);
+          outcome.message = Some(if observation.restart_required {
+            "provider requires a process restart".to_owned()
+          } else {
+            "reload failed; old configuration remains active".to_owned()
+          });
+          outcome.restart_required = observation.restart_required;
+          outcome.recovery_required = observation.recovery_required;
+          outcome.reload = Some(reload_status(plugin_id, &observation, true));
+          return outcome;
+        }
+        let completed = observation.new_ready && observation.old_ready;
+        let reload = reload_status(plugin_id, &observation, completed);
+        if completed && let Some(loaded) = state.loaded.as_mut() {
+          loaded.config = config.clone();
+        }
         state.reload = Some(ReloadState {
           config,
           observation,
-          completed: false,
+          completed,
         });
         state.status = PluginStatus::Loaded;
         let mut outcome =

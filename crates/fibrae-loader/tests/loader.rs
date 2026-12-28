@@ -683,18 +683,9 @@ fn reload_waits_for_both_readiness_flags_and_never_times_out() {
   let reload = outcome.reload.clone().expect("reload status");
   assert!(!reload.completed);
   assert!(loader.in_progress());
-  // Polling advances the provider handoff one step per call.
+  // Reconcile observed once (step 1); polling advances the handoff.
   let first = loader.poll();
   let reload = first
-    .outcome(&id)
-    .expect("outcome")
-    .reload
-    .clone()
-    .expect("reload");
-  assert!(!reload.completed);
-  assert!(loader.in_progress());
-  let second = loader.poll();
-  let reload = second
     .outcome(&id)
     .expect("outcome")
     .reload
@@ -703,8 +694,9 @@ fn reload_waits_for_both_readiness_flags_and_never_times_out() {
   assert!(reload.new_ready);
   assert!(!reload.old_ready);
   assert!(!reload.completed);
-  let third = loader.poll();
-  let reload = third
+  assert!(loader.in_progress());
+  let second = loader.poll();
+  let reload = second
     .outcome(&id)
     .expect("outcome")
     .reload
@@ -857,8 +849,13 @@ fn one_artifact_providers_switch_independently_and_share_code_handles() {
   loader.reconcile(&configs);
   assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
   // Reloading alpha leaves beta untouched and shares the code handle.
+  let slow = value_mapping(vec![
+    ("label", GenericValue::String("two".to_owned())),
+    ("new_ready_after", GenericValue::Integer(2)),
+    ("old_ready_after", GenericValue::Integer(2)),
+  ]);
   loader.reconcile(&configurations(vec![
-    ("demo.alpha", singleton_config("two")),
+    ("demo.alpha", slow),
     (
       "demo.beta",
       GenericValue::Mapping(vec![("left".to_owned(), singleton_config("left"))]),
