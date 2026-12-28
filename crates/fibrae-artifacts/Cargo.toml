@@ -7,7 +7,7 @@ repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Generic native artifact host: generations, leases, ABI validation, and trust"
+description = "Generic native artifact host: code handles, ABI validation, and trust"
 
 [lints]
 workspace = true

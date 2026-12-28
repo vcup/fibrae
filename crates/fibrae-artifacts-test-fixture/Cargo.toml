@@ -7,7 +7,7 @@ repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Native artifact fixture for fibrae-artifacts lifecycle tests"
+description = "Native multi-plugin artifact fixture for fibrae-artifacts code-handle tests"
 
 [lib]
 crate-type = ["cdylib"]
@@ -16,3 +16,4 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
+fibrae-abi = { workspace = true }

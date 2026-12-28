@@ -7,7 +7,7 @@ repository.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Generic native artifact identity, ABI descriptor, and hook conventions"
+description = "Generic native artifact identity, ABI descriptor, generic values, and provider entry ABI"
 
 [lints]
 workspace = true

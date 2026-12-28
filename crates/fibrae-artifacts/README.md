@@ -1,13 +1,13 @@
 # fibrae-artifacts
 
-Generic native artifact host: generations, leases, ABI validation, and trust.
+Generic native artifact host: code handles, ABI validation, and trust.
 
-fibrae-artifacts: generic native artifact host (ADR-0008).
-
-The host owns shared-library loading, ABI validation, generations, leases,
-trust gating, and best-effort release. It has no domain vocabulary: a
-codec, filter, source, or output bridge plugin translates artifact entries
-into its own domain catalog.
+The host owns shared-library loading, ABI validation, trust gating, and owned
+code handles. `ArtifactHost::load` validates trust and ABI, loads the library,
+calls the optional init hook, and returns a `CodeHandle`. Cloning a handle
+keeps the code mapped; releasing or dropping the last handle runs the optional
+deinit hook and closes the library. Symbols resolve through a handle without
+holding the host lock. The host has no domain vocabulary.
 
 ## Build and test
 

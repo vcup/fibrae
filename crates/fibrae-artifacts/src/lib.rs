@@ -1,39 +1,27 @@
 //! Generic native artifact host.
 //!
-//! The host owns shared-library loading, ABI validation, generations, leases,
-//! trust gating, and best-effort release. It has no domain vocabulary: a
-//! consumer bridge plugin translates artifact entries into its own catalog.
+//! The host owns shared-library loading, ABI validation, trust gating, and
+//! owned code handles. Code lifetime follows Rust ownership: a loaded artifact
+//! stays mapped while any [`CodeHandle`] exists, and the last handle releases
+//! the code. The host has no domain vocabulary.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fibrae_abi::{AbiError, DEINIT_SYMBOL, INIT_SYMBOL};
 use parking_lot::Mutex;
 
 pub use fibrae_abi::{AbiDescriptor, ArtifactId};
 
-/// Monotonic generation for one artifact identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArtifactGeneration(u64);
-
-impl ArtifactGeneration {
-  /// The generation number.
-  pub fn get(self) -> u64 {
-    self.0
-  }
-
-  /// Construct a generation number for host bookkeeping and diagnostics.
-  pub fn from_u64(generation: u64) -> Self {
-    Self(generation)
-  }
-}
-
 impl From<AbiError> for ArtifactError {
   fn from(error: AbiError) -> Self {
     match error {
       AbiError::InvalidId(message) => Self::InvalidDescriptor(message),
       AbiError::AbiMismatch(message) => Self::AbiMismatch(message),
+      AbiError::InvalidValue(message) => Self::InvalidDescriptor(message),
     }
   }
 }
@@ -96,144 +84,21 @@ pub struct ArtifactDescriptor {
   pub version: String,
   /// ABI the artifact expects.
   pub abi: AbiDescriptor,
-  /// Capability labels or entry names exposed by the artifact.
-  pub entries: Vec<String>,
   /// Provenance for trust checks.
   pub source: ArtifactSource,
 }
 
-/// Lifecycle state of one generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArtifactState {
-  /// Loaded and validated, not yet published.
-  Prepared,
-  /// Published and serving new acquisitions.
-  Published,
-  /// Stopped serving new acquisitions while leases drain.
-  Retiring,
-  /// Fully retired and released.
-  Retired,
-  /// Failed during prepare, publish, or retire.
-  Failed,
-}
-
-/// Release callback owned by the loaded artifact for plugin-allocated objects.
-pub type ReleaseFn = unsafe extern "C" fn(ctx: *mut std::ffi::c_void);
-
-/// An owned native library plus its validated descriptor.
-pub struct LoadedArtifact {
-  library: Arc<libloading::Library>,
-  descriptor: ArtifactDescriptor,
-  deinit: Option<unsafe extern "C" fn()>,
-}
-
-impl std::fmt::Debug for LoadedArtifact {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("LoadedArtifact")
-      .field("descriptor", &self.descriptor)
-      .finish_non_exhaustive()
-  }
-}
-
-/// One immutable generation of an artifact.
-pub struct ArtifactEntry {
-  /// Generation number.
-  pub generation: ArtifactGeneration,
-  /// Descriptor from the artifact.
-  pub descriptor: ArtifactDescriptor,
-  /// Current state.
-  pub state: ArtifactState,
-  /// Live lease count.
-  pub leases: usize,
-  /// Resident artifact; taken and dropped at retirement.
-  loaded: Option<LoadedArtifact>,
-  /// Whether the library was released by retirement.
-  unloaded: bool,
-}
-
-impl ArtifactEntry {
-  /// Outstanding lease count.
-  pub fn leases(&self) -> usize {
-    self.leases
-  }
-
-  /// Whether the library was released.
-  pub fn unloaded(&self) -> bool {
-    self.unloaded
-  }
-}
-
-/// An owned lease on a generation. Dropping it releases the lease and may
-/// complete a pending retirement once the count reaches zero.
-pub struct ArtifactLease {
-  generation: ArtifactGeneration,
-  entry: Arc<Mutex<ArtifactEntry>>,
-  released: bool,
-}
-
-impl std::fmt::Debug for ArtifactLease {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("ArtifactLease")
-      .field("generation", &self.generation)
-      .field("released", &self.released)
-      .finish()
-  }
-}
-
-impl ArtifactLease {
-  /// The generation this lease pins.
-  pub fn generation(&self) -> ArtifactGeneration {
-    self.generation
-  }
-
-  /// Run a provider callback with the generation library while the lease is
-  /// held. The host lock is released before the callback runs.
-  pub fn with_library<R>(
-    &self,
-    callback: impl FnOnce(&libloading::Library) -> R,
-  ) -> Result<R, ArtifactError> {
-    let library = {
-      let entry = self.entry.lock();
-      entry
-        .loaded
-        .as_ref()
-        .map(|artifact| Arc::clone(&artifact.library))
-    }
-    .ok_or_else(|| ArtifactError::LoadFailed("artifact library is no longer resident".into()))?;
-    Ok(callback(&library))
-  }
-
-  /// Explicitly release the lease; idempotent.
-  pub fn release(mut self) {
-    self.release_inner();
-  }
-
-  fn release_inner(&mut self) {
-    if self.released {
-      return;
-    }
-    self.released = true;
-    let loaded = {
-      let mut entry = self.entry.lock();
-      entry.leases = entry.leases.saturating_sub(1);
-      if entry.state == ArtifactState::Retiring && entry.leases == 0 {
-        entry.state = ArtifactState::Retired;
-        entry.unloaded = true;
-        entry.loaded.take()
-      } else {
-        None
-      }
-    };
-    if let Some(artifact) = loaded {
-      release_loaded(artifact);
-    }
-  }
-}
-
-impl Drop for ArtifactLease {
-  fn drop(&mut self) {
-    self.release_inner();
-  }
+/// Status of one loaded artifact version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactStatus {
+  /// Stable artifact identity.
+  pub id: ArtifactId,
+  /// Artifact version string.
+  pub version: String,
+  /// Live code handles across every loaded version of this artifact.
+  pub handles: usize,
+  /// Whether releasing the code failed and left it mapped.
+  pub release_failed: bool,
 }
 
 /// Artifact host errors.
@@ -249,12 +114,12 @@ pub enum ArtifactError {
   LoadFailed(String),
   /// The artifact ID is unknown.
   UnknownArtifact(String),
-  /// No published generation exists.
-  NoPublishedGeneration(String),
   /// A required symbol is missing.
   MissingSymbol(String),
   /// Initialization failed.
   InitFailed(String),
+  /// Releasing loaded code failed; the code remains mapped.
+  ReleaseFailed(String),
 }
 
 impl std::fmt::Display for ArtifactError {
@@ -265,34 +130,206 @@ impl std::fmt::Display for ArtifactError {
       Self::TrustDenied(message) => write!(f, "trust denied: {message}"),
       Self::LoadFailed(message) => write!(f, "failed to load artifact: {message}"),
       Self::UnknownArtifact(id) => write!(f, "unknown artifact `{id}`"),
-      Self::NoPublishedGeneration(id) => write!(f, "no published generation for `{id}`"),
       Self::MissingSymbol(symbol) => write!(f, "missing artifact symbol `{symbol}`"),
       Self::InitFailed(message) => write!(f, "artifact initialization failed: {message}"),
+      Self::ReleaseFailed(message) => write!(f, "artifact release failed: {message}"),
     }
   }
 }
 
 impl std::error::Error for ArtifactError {}
 
-/// Host bookkeeping for one artifact identity.
-struct ArtifactRecord {
-  generations: BTreeMap<ArtifactGeneration, Arc<Mutex<ArtifactEntry>>>,
-  published: Option<ArtifactGeneration>,
-  next_generation: u64,
+/// One loaded artifact version shared by every handle on it.
+struct LoadedCode {
+  descriptor: ArtifactDescriptor,
+  library: Mutex<Option<Arc<libloading::Library>>>,
+  deinit: Option<unsafe extern "C" fn()>,
+  handles: AtomicUsize,
+  release_failed: AtomicBool,
+}
+
+impl LoadedCode {
+  fn handles(&self) -> usize {
+    self.handles.load(Ordering::Acquire)
+  }
+
+  fn release_failed(&self) -> bool {
+    self.release_failed.load(Ordering::Acquire)
+  }
+
+  fn library(&self) -> Option<Arc<libloading::Library>> {
+    self.library.lock().as_ref().map(Arc::clone)
+  }
+
+  fn take_library(&self) -> Option<Arc<libloading::Library>> {
+    self.library.lock().take()
+  }
+
+  fn restore_library(&self, library: Arc<libloading::Library>) {
+    *self.library.lock() = Some(library);
+  }
+}
+
+/// Shared host bookkeeping, cloned into every code handle.
+#[derive(Default)]
+struct HostState {
+  artifacts: Mutex<BTreeMap<ArtifactId, Vec<Arc<LoadedCode>>>>,
+}
+
+impl HostState {
+  fn remove(&self, code: &Arc<LoadedCode>) {
+    let mut artifacts = self.artifacts.lock();
+    let mut empty = false;
+    if let Some(codes) = artifacts.get_mut(&code.descriptor.id) {
+      codes.retain(|candidate| !Arc::ptr_eq(candidate, code));
+      empty = codes.is_empty();
+    }
+    if empty {
+      artifacts.remove(&code.descriptor.id);
+    }
+  }
+}
+
+/// An owned handle on loaded artifact code.
+///
+/// Cloning a handle keeps the code mapped; each clone is one handle in the
+/// host's count. Releasing or dropping the last handle calls the artifact's
+/// optional deinit hook and closes the library. Symbols resolve through the
+/// handle without holding the host lock.
+pub struct CodeHandle {
+  code: Arc<LoadedCode>,
+  host: Arc<HostState>,
+  released: bool,
+}
+
+impl std::fmt::Debug for CodeHandle {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CodeHandle")
+      .field("id", &self.code.descriptor.id)
+      .field("version", &self.code.descriptor.version)
+      .field("released", &self.released)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Clone for CodeHandle {
+  fn clone(&self) -> Self {
+    self.code.handles.fetch_add(1, Ordering::AcqRel);
+    Self {
+      code: Arc::clone(&self.code),
+      host: Arc::clone(&self.host),
+      released: false,
+    }
+  }
+}
+
+impl CodeHandle {
+  /// The artifact identity this code belongs to.
+  pub fn id(&self) -> &ArtifactId {
+    &self.code.descriptor.id
+  }
+
+  /// The artifact version this code belongs to.
+  pub fn version(&self) -> &str {
+    &self.code.descriptor.version
+  }
+
+  /// The descriptor this code was loaded from.
+  pub fn descriptor(&self) -> &ArtifactDescriptor {
+    &self.code.descriptor
+  }
+
+  /// Resolve a symbol address through this handle without holding the host
+  /// lock. The symbol name may be NUL-terminated.
+  pub fn symbol_address(&self, name: &[u8]) -> Result<*const c_void, ArtifactError> {
+    let library = self
+      .code
+      .library()
+      .ok_or_else(|| ArtifactError::LoadFailed("artifact library is no longer resident".into()))?;
+    // SAFETY: the caller only reads the returned address as the symbol it
+    // names; the handle keeps the library mapped for the returned pointer's
+    // intended use while any handle exists.
+    let symbol = unsafe { library.get::<*const c_void>(name) };
+    match symbol {
+      Ok(symbol) => Ok(*symbol),
+      Err(_) => Err(ArtifactError::MissingSymbol(display_symbol_name(name))),
+    }
+  }
+
+  /// Release one handle. The last handle runs the optional deinit hook and
+  /// closes the library; a close failure leaves the code mapped and returns
+  /// [`ArtifactError::ReleaseFailed`].
+  pub fn release(mut self) -> Result<(), ArtifactError> {
+    self.released = true;
+    self.release_inner()
+  }
+
+  fn release_inner(&self) -> Result<(), ArtifactError> {
+    let previous = self.code.handles.fetch_sub(1, Ordering::AcqRel);
+    if previous > 1 {
+      return Ok(());
+    }
+    let library = self.code.take_library();
+    let Some(library) = library else {
+      // The library was already closed; only the bookkeeping remains.
+      self.host.remove(&self.code);
+      return Ok(());
+    };
+    // A symbol resolved through the handle can still hold an `Arc` to the
+    // library. Do not run deinit until the library is uniquely owned, so a
+    // failed release leaves the artifact initialized and mapped.
+    let library = match Arc::try_unwrap(library) {
+      Ok(library) => library,
+      Err(library) => {
+        self.code.restore_library(library);
+        self.code.release_failed.store(true, Ordering::Release);
+        return Err(ArtifactError::ReleaseFailed(
+          "artifact library is still referenced".into(),
+        ));
+      }
+    };
+    if let Some(deinit) = self.code.deinit {
+      // SAFETY: the artifact was initialized on load and its code is still
+      // mapped while this last handle exists.
+      unsafe { deinit() };
+    }
+    match library.close() {
+      Ok(()) => {
+        self.host.remove(&self.code);
+        Ok(())
+      }
+      Err(error) => {
+        // libloading forgets the handle on error: the code stays mapped and
+        // the host reports a release failure until recovery.
+        self.code.release_failed.store(true, Ordering::Release);
+        Err(ArtifactError::ReleaseFailed(error.to_string()))
+      }
+    }
+  }
+}
+
+impl Drop for CodeHandle {
+  fn drop(&mut self) {
+    if self.released {
+      return;
+    }
+    // Best effort: a close failure is recorded on the host status.
+    let _ = self.release_inner();
+  }
 }
 
 /// The generic artifact host.
 #[derive(Default)]
 pub struct ArtifactHost {
   trust: TrustPolicy,
-  artifacts: Mutex<BTreeMap<ArtifactId, ArtifactRecord>>,
+  state: Arc<HostState>,
 }
 
 impl std::fmt::Debug for ArtifactHost {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("ArtifactHost")
-      .field("artifacts", &self.artifacts.lock().len())
-      .finish()
+      .field("artifacts", &self.state.artifacts.lock().len())
+      .finish_non_exhaustive()
   }
 }
 
@@ -301,7 +338,7 @@ impl ArtifactHost {
   pub fn new(trust: TrustPolicy) -> Self {
     Self {
       trust,
-      artifacts: Mutex::new(BTreeMap::new()),
+      state: Arc::new(HostState::default()),
     }
   }
 
@@ -310,18 +347,15 @@ impl ArtifactHost {
     &self.trust
   }
 
-  /// Load and prepare a candidate generation without publishing it.
+  /// Load an artifact and return an owned code handle.
   ///
-  /// Validation order: descriptor basics, trust policy, ABI identity,
-  /// library load, optional init. A failure leaves the published generation
-  /// untouched and releases the candidate.
-  pub fn prepare(
-    &self,
-    descriptor: ArtifactDescriptor,
-  ) -> Result<(ArtifactGeneration, ArtifactLease), ArtifactError> {
-    if descriptor.entries.is_empty() {
+  /// Validation order: descriptor basics, trust policy, ABI identity, source
+  /// path, library load, optional init hook. Trust and ABI failures never load
+  /// the library or call init. Any failure leaves nothing loaded.
+  pub fn load(&self, descriptor: ArtifactDescriptor) -> Result<CodeHandle, ArtifactError> {
+    if descriptor.version.is_empty() {
       return Err(ArtifactError::InvalidDescriptor(
-        "artifact declares no entries".into(),
+        "artifact version is empty".into(),
       ));
     }
     self.trust.check(&descriptor.source)?;
@@ -330,6 +364,8 @@ impl ArtifactHost {
       descriptor.source.path.clone().ok_or_else(|| {
         ArtifactError::LoadFailed("artifact source has no filesystem path".into())
       })?;
+    // SAFETY: the host trusts the artifact after the policy and ABI checks;
+    // the library must expose the declared hooks.
     let library = Arc::new(
       unsafe { libloading::Library::new(&path) }
         .map_err(|error| ArtifactError::LoadFailed(error.to_string()))?,
@@ -337,6 +373,7 @@ impl ArtifactHost {
     let init = resolve_optional_init(&library)?;
     let deinit = resolve_optional_deinit(&library)?;
     if let Some(init) = init {
+      // SAFETY: the symbol has the declared init hook signature.
       let status = unsafe { init() };
       if status != 0 {
         return Err(ArtifactError::InitFailed(format!(
@@ -345,238 +382,80 @@ impl ArtifactHost {
         )));
       }
     }
-    let artifact_id = descriptor.id.clone();
-    let mut artifacts = self.artifacts.lock();
-    let next = artifacts
-      .get(&artifact_id)
-      .map_or(1, |record| record.next_generation + 1);
-    let generation = ArtifactGeneration(next);
-    let entry = Arc::new(Mutex::new(ArtifactEntry {
-      generation,
-      descriptor: descriptor.clone(),
-      state: ArtifactState::Prepared,
-      leases: 1,
-      loaded: Some(LoadedArtifact {
-        library,
-        descriptor: descriptor.clone(),
-        deinit,
-      }),
-      unloaded: false,
-    }));
-    let record = artifacts
-      .entry(artifact_id.clone())
-      .or_insert_with(|| ArtifactRecord {
-        generations: BTreeMap::new(),
-        published: None,
-        next_generation: 0,
-      });
-    record.next_generation = next;
-    record.generations.insert(generation, Arc::clone(&entry));
-    Ok((
-      generation,
-      ArtifactLease {
-        generation,
-        entry,
-        released: false,
-      },
-    ))
-  }
-
-  /// Publish a prepared generation as current for its artifact.
-  pub fn publish(
-    &self,
-    id: &ArtifactId,
-    generation: ArtifactGeneration,
-  ) -> Result<(), ArtifactError> {
-    let mut artifacts = self.artifacts.lock();
-    let record = artifacts
-      .get_mut(id)
-      .ok_or_else(|| ArtifactError::UnknownArtifact(id.as_str().to_owned()))?;
-    let entry = record
-      .generations
-      .get(&generation)
-      .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let mut entry = entry.lock();
-    if !matches!(
-      entry.state,
-      ArtifactState::Prepared | ArtifactState::Published
-    ) {
-      return Err(ArtifactError::InvalidDescriptor(format!(
-        "generation {} cannot be published (state {:?})",
-        generation.get(),
-        entry.state
-      )));
-    }
-    entry.state = ArtifactState::Published;
-    record.published = Some(generation);
-    Ok(())
-  }
-
-  /// Acquire a lease on the currently published generation.
-  pub fn acquire(&self, id: &ArtifactId) -> Result<ArtifactLease, ArtifactError> {
-    let artifacts = self.artifacts.lock();
-    let record = artifacts
-      .get(id)
-      .ok_or_else(|| ArtifactError::UnknownArtifact(id.as_str().to_owned()))?;
-    let generation = record
-      .published
-      .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let entry_arc = record
-      .generations
-      .get(&generation)
-      .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let mut entry = entry_arc.lock();
-    if entry.state != ArtifactState::Published {
-      return Err(ArtifactError::NoPublishedGeneration(id.as_str().to_owned()));
-    }
-    entry.leases += 1;
-    drop(entry);
-    Ok(ArtifactLease {
-      generation,
-      entry: Arc::clone(entry_arc),
-      released: false,
-    })
-  }
-
-  /// Acquire a lease on one specific generation, typically the generation a
-  /// bridge provider was created from. Only a published generation serves new
-  /// acquisitions; a retiring or retired generation rejects them.
-  pub fn acquire_at(
-    &self,
-    id: &ArtifactId,
-    generation: ArtifactGeneration,
-  ) -> Result<ArtifactLease, ArtifactError> {
-    let artifacts = self.artifacts.lock();
-    let record = artifacts
-      .get(id)
-      .ok_or_else(|| ArtifactError::UnknownArtifact(id.as_str().to_owned()))?;
-    let entry_arc = record
-      .generations
-      .get(&generation)
-      .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let mut entry = entry_arc.lock();
-    if entry.state != ArtifactState::Published {
-      return Err(ArtifactError::NoPublishedGeneration(id.as_str().to_owned()));
-    }
-    entry.leases += 1;
-    drop(entry);
-    Ok(ArtifactLease {
-      generation,
-      entry: Arc::clone(entry_arc),
-      released: false,
-    })
-  }
-
-  /// Stop a generation from serving new acquisitions. If its leases are
-  /// already drained, deinit and library release happen immediately;
-  /// otherwise the final lease drop completes retirement exactly once.
-  pub fn retire(
-    &self,
-    id: &ArtifactId,
-    generation: ArtifactGeneration,
-  ) -> Result<(), ArtifactError> {
-    let artifacts = self.artifacts.lock();
-    let record = artifacts
-      .get(id)
-      .ok_or_else(|| ArtifactError::UnknownArtifact(id.as_str().to_owned()))?;
-    let entry_arc = record
-      .generations
-      .get(&generation)
-      .ok_or_else(|| ArtifactError::NoPublishedGeneration(id.as_str().to_owned()))?;
-    let loaded = {
-      let mut entry = entry_arc.lock();
-      if matches!(
-        entry.state,
-        ArtifactState::Retired | ArtifactState::Retiring
-      ) {
-        return Ok(());
-      }
-      entry.state = ArtifactState::Retiring;
-      if entry.leases == 0 {
-        entry.state = ArtifactState::Retired;
-        entry.unloaded = true;
-        entry.loaded.take()
-      } else {
-        None
-      }
-    };
-    if let Some(artifact) = loaded {
-      release_loaded(artifact);
-    }
-    drop(artifacts);
-    let mut artifacts = self.artifacts.lock();
-    if let Some(record) = artifacts.get_mut(id)
-      && record.published == Some(generation)
-    {
-      record.published = None;
-    }
-    Ok(())
-  }
-
-  /// The published generation for an artifact, if any.
-  pub fn published(&self, id: &ArtifactId) -> Option<ArtifactGeneration> {
+    let id = descriptor.id.clone();
+    let code = Arc::new(LoadedCode {
+      descriptor,
+      library: Mutex::new(Some(library)),
+      deinit,
+      handles: AtomicUsize::new(1),
+      release_failed: AtomicBool::new(false),
+    });
     self
+      .state
       .artifacts
       .lock()
+      .entry(id)
+      .or_default()
+      .push(Arc::clone(&code));
+    Ok(CodeHandle {
+      code,
+      host: Arc::clone(&self.state),
+      released: false,
+    })
+  }
+
+  /// Live code handles for an artifact across its loaded versions.
+  pub fn handles(&self, id: &ArtifactId) -> usize {
+    let artifacts = self.state.artifacts.lock();
+    artifacts
       .get(id)
-      .and_then(|record| record.published)
+      .map_or(0, |codes| codes.iter().map(|code| code.handles()).sum())
   }
 
-  /// Current state of a generation.
-  pub fn state(&self, id: &ArtifactId, generation: ArtifactGeneration) -> Option<ArtifactState> {
-    let artifacts = self.artifacts.lock();
-    let record = artifacts.get(id)?;
-    let entry = record.generations.get(&generation)?.lock();
-    Some(entry.state)
+  /// Loaded versions of an artifact with handle counts and release state.
+  pub fn status(&self, id: &ArtifactId) -> Vec<ArtifactStatus> {
+    let artifacts = self.state.artifacts.lock();
+    artifacts.get(id).map_or_else(Vec::new, |codes| {
+      codes
+        .iter()
+        .map(|code| ArtifactStatus {
+          id: code.descriptor.id.clone(),
+          version: code.descriptor.version.clone(),
+          handles: code.handles(),
+          release_failed: code.release_failed(),
+        })
+        .collect()
+    })
   }
 
-  /// Lease count of a generation.
-  pub fn leases(&self, id: &ArtifactId, generation: ArtifactGeneration) -> Option<usize> {
-    let artifacts = self.artifacts.lock();
-    let record = artifacts.get(id)?;
-    let entry = record.generations.get(&generation)?.lock();
-    Some(entry.leases)
+  /// Alias for [`ArtifactHost::status`].
+  pub fn loaded(&self, id: &ArtifactId) -> Vec<ArtifactStatus> {
+    self.status(id)
   }
 
-  /// Whether the generation library has been released (best effort).
-  pub fn unloaded(&self, id: &ArtifactId, generation: ArtifactGeneration) -> Option<bool> {
-    let artifacts = self.artifacts.lock();
-    let record = artifacts.get(id)?;
-    let entry = record.generations.get(&generation)?.lock();
-    Some(entry.unloaded())
+  /// Whether releasing code for an artifact failed and left it mapped.
+  pub fn release_failed(&self, id: &ArtifactId) -> bool {
+    let artifacts = self.state.artifacts.lock();
+    artifacts
+      .get(id)
+      .is_some_and(|codes| codes.iter().any(|code| code.release_failed()))
   }
 
-  /// All known artifact IDs.
+  /// All artifact IDs with loaded or unreleased code.
   pub fn artifact_ids(&self) -> Vec<ArtifactId> {
-    self.artifacts.lock().keys().cloned().collect()
-  }
-
-  /// State and lease count of every generation for an artifact.
-  pub fn generations(&self, id: &ArtifactId) -> Vec<(ArtifactGeneration, ArtifactState, usize)> {
-    let artifacts = self.artifacts.lock();
-    let Some(record) = artifacts.get(id) else {
-      return Vec::new();
-    };
-    record
-      .generations
-      .iter()
-      .map(|(generation, entry)| {
-        let entry = entry.lock();
-        (*generation, entry.state, entry.leases)
-      })
-      .collect()
+    self.state.artifacts.lock().keys().cloned().collect()
   }
 }
 
-fn release_loaded(artifact: LoadedArtifact) {
-  if let Some(deinit) = artifact.deinit {
-    unsafe { deinit() };
-  }
-  drop(artifact);
+fn display_symbol_name(name: &[u8]) -> String {
+  let name = name.strip_suffix(&[0]).unwrap_or(name);
+  String::from_utf8_lossy(name).into_owned()
 }
+
 fn resolve_optional_init(
   library: &libloading::Library,
 ) -> Result<Option<unsafe extern "C" fn() -> i32>, ArtifactError> {
+  // SAFETY: the init hook has the declared `extern "C" fn() -> i32` signature.
   let symbol = unsafe { library.get::<unsafe extern "C" fn() -> i32>(INIT_SYMBOL) };
   match symbol {
     Ok(symbol) => {
@@ -590,6 +469,7 @@ fn resolve_optional_init(
 fn resolve_optional_deinit(
   library: &libloading::Library,
 ) -> Result<Option<unsafe extern "C" fn()>, ArtifactError> {
+  // SAFETY: the deinit hook has the declared `extern "C" fn()` signature.
   let symbol = unsafe { library.get::<unsafe extern "C" fn()>(DEINIT_SYMBOL) };
   match symbol {
     Ok(symbol) => {

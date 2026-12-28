@@ -119,6 +119,9 @@ dependencies = [
 [[package]]
 name = "fibrae-artifacts-test-fixture"
 version = "0.0.0"
+dependencies = [
+ "fibrae-abi",
+]
 
 [[package]]
 name = "fibrae-config"

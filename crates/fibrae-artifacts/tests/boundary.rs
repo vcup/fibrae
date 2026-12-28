@@ -1,8 +1,8 @@
 //! Dependency-boundary tests for the generic artifact host (ADR-0008).
 //!
 //! `fibrae-artifacts` is consumer-agnostic: it owns native loading, ABI,
-//! generations, leases, and trust but must not depend on domain crates,
-//! the runtime, configuration formats, or the engine.
+//! code handles, and trust but must not depend on domain crates, the runtime,
+//! configuration formats, or the engine.
 
 #![expect(clippy::expect_used, reason = "boundary tests assert on manifest data")]
 
@@ -112,6 +112,51 @@ fn artifact_host_has_no_domain_runtime_or_config_vocabulary() {
       );
     }
   }
+}
+
+#[test]
+fn artifact_host_has_no_removed_lifecycle_vocabulary() {
+  let src = workspace_root().join("crates").join(CRATE).join("src");
+  let mut files = Vec::new();
+  collect(&src, &mut files);
+  let forbidden = [
+    "ArtifactGeneration",
+    "ArtifactState",
+    "ArtifactLease",
+    "NoPublishedGeneration",
+    "ArtifactEntry",
+    "prepare(",
+    "publish(",
+    "acquire(",
+    "acquire_at(",
+    "retire(",
+    "published(",
+    "generations(",
+    "unloaded(",
+  ];
+  let forbidden_words = ["lease", "leases", "generation", "generations"];
+  for (path, content) in &files {
+    for term in forbidden {
+      assert!(
+        !content.contains(term),
+        "{} must not contain {term:?}",
+        path.display()
+      );
+    }
+    for word in forbidden_words {
+      assert!(
+        !contains_word(content, word),
+        "{} must not contain the word {word:?}",
+        path.display()
+      );
+    }
+  }
+}
+
+fn contains_word(content: &str, word: &str) -> bool {
+  content
+    .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+    .any(|token| token == word)
 }
 
 fn collect(dir: &std::path::Path, files: &mut Vec<(PathBuf, String)>) {
