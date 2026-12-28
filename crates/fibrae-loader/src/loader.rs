@@ -148,7 +148,12 @@ impl Loader {
       registry: PluginRegistry::default(),
     };
     loader.rebuild_candidates();
-    loader.rebuild_registry();
+    let plugin_ids: Vec<PluginId> = loader.plugins.keys().cloned().collect();
+    for plugin_id in &plugin_ids {
+      loader.resolve_effective(plugin_id, false);
+    }
+    let diagnostics = loader.rebuild_registry();
+    loader.diagnostics.extend(diagnostics);
     loader
   }
 
@@ -205,6 +210,7 @@ impl Loader {
       for diagnostic in &conflicts {
         self.diagnostics.push(diagnostic.clone());
       }
+      self.reported_diagnostics = self.diagnostics.len();
       return conflicts;
     }
     let key = (artifact_id, registration.manifest.version.clone());
@@ -215,6 +221,7 @@ impl Loader {
     for diagnostic in &diagnostics {
       self.diagnostics.push(diagnostic.clone());
     }
+    self.reported_diagnostics = self.diagnostics.len();
     diagnostics
   }
 
@@ -380,7 +387,9 @@ impl Loader {
     report
       .outcomes
       .sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
-    self.rebuild_registry();
+    for diagnostic in self.rebuild_registry() {
+      self.diagnostics.push(diagnostic);
+    }
     report.restart_required = self.plugins.values().any(|state| state.restart_required);
     report.recovery_required = self.plugins.values().any(|state| state.recovery_required);
     report.diagnostics = self.take_new_diagnostics();
@@ -461,13 +470,7 @@ impl Loader {
       .plugins
       .iter()
       .map(|(plugin_id, state)| {
-        let effective = state
-          .effective
-          .clone()
-          .or_else(|| match state.candidates.as_slice() {
-            [only] => Some(only.id.clone()),
-            _ => None,
-          });
+        let effective = state.effective.clone();
         let effective_candidate = effective.as_ref().and_then(|effective| {
           state
             .candidates
@@ -512,14 +515,10 @@ impl Loader {
 
   /// The effective provider for a plugin ID, if one is selected.
   pub fn effective_provider(&self, plugin_id: &PluginId) -> Option<ProviderId> {
-    let state = self.plugins.get(plugin_id)?;
-    if let Some(effective) = &state.effective {
-      return Some(effective.clone());
-    }
-    match state.candidates.as_slice() {
-      [only] => Some(only.id.clone()),
-      _ => None,
-    }
+    self
+      .plugins
+      .get(plugin_id)
+      .and_then(|state| state.effective.clone())
   }
 
   /// The plugin registry describing every known plugin ID.
