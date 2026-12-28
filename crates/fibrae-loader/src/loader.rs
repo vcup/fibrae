@@ -1274,6 +1274,8 @@ impl Loader {
             .as_ref()
             .map(|loaded| loaded.provider_id.clone());
           state.status = PluginStatus::Loaded;
+          state.restart_required |= error.restart_required;
+          state.recovery_required |= error.recovery_required;
           let mut outcome =
             PluginOutcome::new(plugin_id, PluginAction::Failed, PluginStatus::Loaded);
           outcome.message = Some(error.message);
@@ -1318,6 +1320,12 @@ impl Loader {
       }
       Some(Err(error)) => {
         // Configure failure keeps the old configuration active.
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
+        state.restart_required |= error.restart_required;
+        state.recovery_required |= error.recovery_required;
         let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Failed, PluginStatus::Loaded);
         outcome.message = Some(error.message);
         outcome.restart_required = error.restart_required;
@@ -1382,6 +1390,12 @@ impl Loader {
       }
       Some(Err(error)) => {
         // Failed reload keeps the old provider and configuration.
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
+        state.restart_required |= error.restart_required;
+        state.recovery_required |= error.recovery_required;
         let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Failed, PluginStatus::Loaded);
         outcome.message = Some(error.message);
         outcome.restart_required = error.restart_required;
