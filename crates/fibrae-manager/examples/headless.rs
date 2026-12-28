@@ -5,7 +5,7 @@
 //! lifecycle: preview with a transient fingerprint, direct execute with
 //! polling, provider selection, plugin enablement, configuration apply/save,
 //! update, rollback, and uninstall. It prints a serializable view model showing
-//! how a future UI would consume snapshots, previews, results, and events. It
+//! how a future UI would consume views, previews, results, and events. It
 //! uses no UI toolkit.
 
 use std::error::Error;

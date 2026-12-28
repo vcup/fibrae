@@ -1,6 +1,7 @@
 # fibrae-artifacts-test-fixture
 
-Native multi-plugin artifact fixture for fibrae-artifacts code-handle tests.
+Native multi-plugin artifact fixture for fibrae-artifacts code-handle tests and
+the manager example.
 
 Test-only cdylib fixture loaded through the native artifact host. It exports
 `fibrae_artifact_init` and `fibrae_artifact_deinit` plus three versioned

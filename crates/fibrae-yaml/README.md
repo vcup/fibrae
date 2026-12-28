@@ -25,4 +25,6 @@ edited through `YamlStream`; `YamlConfigDocument` accepts one document.
 `YamlConfigStore` and `YamlStreamStore` write atomically: a process-unique
 temporary file is written, fsynced, and renamed over the target, so
 concurrent saves never expose a partial file and the last completed save
-wins. The crate depends only on `fibrae-config` and `oneyaml`.
+wins. The crate depends only on `fibrae-config` and `oneyaml`. It is not
+extended for namespaces, includes, or plugin instances; composed
+configuration is provided by the KDL adapter.

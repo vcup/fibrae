@@ -7,7 +7,8 @@ and domain interfaces.
 ## Generic values
 
 `GenericValue` is the format-neutral configuration value crossing the
-provider ABI. `encode_generic` and `decode_generic` implement the canonical
+provider ABI: null, bool, integer, float, string, sequence, and ordered
+mapping. `encode_generic` and `decode_generic` implement the canonical
 length-prefixed wire format; malformed input is an `AbiError::InvalidValue`.
 
 ## Provider entry ABI
@@ -16,5 +17,10 @@ length-prefixed wire format; malformed input is an `AbiError::InvalidValue`.
 `reload`, `observe`, `release`, and `free_string`, with `PROVIDER_ENTRY_VERSION`
 and a size header. An artifact exposes one entry symbol per provider; the
 manifest names that symbol and `ProviderEntryFn` returns the static
-descriptor. `ProviderObservationV1` carries the provider-defined state string
-and the `OBSERVATION_*` readiness flags.
+descriptor. Provider and runtime instance handles are opaque. The loader
+checks the version and size before calling any function pointer.
+
+`ProviderObservationV1` carries the provider-defined state string and the
+`OBSERVATION_*` flags: new code ready, old code ready, failed,
+restart-required, and recovery-required. `AbiString` and `ByteSlice` are
+borrowed byte views; `STATUS_OK` and `STATUS_ERROR` are the status returns.

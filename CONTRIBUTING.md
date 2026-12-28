@@ -11,5 +11,7 @@ cargo test --workspace --locked
 
 Dependency-boundary tests assert the normal dependency closure of each crate.
 The kernel and ABI crates are leaves; format adapters depend only on
-`fibrae-config`; the manager depends on no format or UI crate. Preserve
-comments unless the behavior they describe is intentionally removed.
+`fibrae-config`; the loader and manager depend on no format or UI crate; the
+KDL adapter depends on no artifact or manager crate; only the optional watcher
+depends on an OS-notification crate. Preserve comments unless the behavior they
+describe is intentionally removed.

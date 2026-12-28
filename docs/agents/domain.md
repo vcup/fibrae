@@ -32,4 +32,4 @@
 
 如果输出与已有 ADR 冲突，明确指出来，不要静默覆盖：
 
-> _与 ADR-0007（event-sourced orders）冲突，但值得重新讨论，因为……_
+> _与 ADR-0007（composed configuration and the secret model）冲突，但值得重新讨论，因为……_

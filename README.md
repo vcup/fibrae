@@ -1,8 +1,10 @@
 # fibrae
 
-Reusable plugin infrastructure: a generic in-process kernel, native artifact
-host, signed package distribution, a complete headless plugin manager, and
-format-neutral configuration tooling with lossless KDL and YAML adapters.
+Reusable plugin infrastructure: a generic in-process kernel, a generic plugin
+loader, a native artifact host with owned code handles, signed package
+distribution, a direct headless manager, format-neutral configuration with a
+composed configuration model, optional lossless KDL and YAML adapters, and an
+optional OS file watcher.
 
 Fibrae ships no UI library. A management UI or CLI is an application built on
 `fibrae-manager`; the repository includes headless examples.
@@ -16,19 +18,23 @@ use two-space indentation. Crates are not published to crates.io and set
 | Crate | Role |
 |---|---|
 | `fibrae` | Generic in-process plugin kernel |
-| `fibrae-abi` | Artifact ID, ABI descriptor, generic hook symbols |
-| `fibrae-artifacts` | Native artifact host: generations, leases, trust |
-| `fibrae-config` | Format-neutral values, schemas, diagnostics, edit/store contracts |
-| `fibrae-kdl` | Lossless KDL v2 documents and file store |
+| `fibrae-abi` | Artifact identity, ABI descriptor, generic values, and versioned provider entry ABI |
+| `fibrae-artifacts` | Native artifact host: code handles, trust, ABI validation |
+| `fibrae-config` | Format-neutral configuration model: values, plugin registry, schemas, composition, secrets, hashes, edits |
+| `fibrae-kdl` | Lossless KDL v2 documents and the KDL configuration adapter |
 | `fibrae-yaml` | Lossless YAML 1.2 documents, streams, and file store |
-| `fibrae-distribution` | Signed manifests, verification, immutable package store |
-| `fibrae-manager` | Headless plugin manager: plans, approvals, lifecycle, history |
-| `fibrae-artifacts-test-fixture` | Native fixture for tests and examples |
+| `fibrae-distribution` | Signed multi-plugin manifests, verification, immutable package store |
+| `fibrae-loader` | Plugin loader: provider candidates, effective provider, status, reload boundaries, code-handle lifetime |
+| `fibrae-manager` | Headless manager: preview, direct execute, provider selection, configuration facade, history |
+| `fibrae-watcher` | Optional OS file watcher and configuration session |
+| `fibrae-artifacts-test-fixture` | Native multi-plugin fixture for tests and examples |
 
 Dependency direction is enforced by tests: the kernel, ABI, and config layers
-are leaves; format adapters depend only on `fibrae-config`; the manager has no
-format or UI dependency. The kernel, ABI, artifacts, distribution, and manager
-closures contain no KDL or YAML crate.
+are leaves; format adapters depend only on `fibrae-config`; the loader and
+manager have no format or UI dependency; the KDL adapter does not depend on
+artifacts or the manager. The kernel, ABI, artifacts, distribution, loader,
+manager, and watcher closures contain no KDL or YAML crate, and no crate other
+than the optional watcher depends on an OS-notification crate.
 
 ## Build and test
 
@@ -55,18 +61,20 @@ cargo run -p fibrae-kdl --example edit
 cargo run -p fibrae-yaml --example edit
 ```
 
-The manager example composes a real artifact host and fixture packages (one
-with a dependency), runs the lifecycle with both the KDL and YAML
-configuration stores, and prints source scanning, verification reports,
-plans, approvals, configuration reads and plans, update, rollback, events,
-snapshots, and uninstall results. It also returns a serializable view model
-showing how a future UI would consume snapshots, plans, events, and history.
-The adapter examples edit a commented KDL/YAML document without reformatting
-it.
+The manager example composes a real artifact host, built-in providers, and
+fixture packages (one with a dependency), and drives the lifecycle with a
+minimal JSON configuration format: preview with a transient fingerprint, direct
+execute with polling, provider selection, plugin enablement, configuration
+apply and save, update, rollback, uninstall, and a serializable view model
+showing how a future UI would consume plugin, artifact, package, declaration,
+diagnostic, history, configuration, and event views. The adapter examples edit
+a commented KDL/YAML document without reformatting it.
 
 ## Design
 
 Decisions are recorded under [docs/adr](docs/adr/): workspace and quality
 rules, generic ABI, format-neutral configuration, signed distribution,
-headless manager ownership, and supply-chain gates. Domain vocabulary is in
-[GLOSSARY.md](GLOSSARY.md).
+headless manager ownership, supply-chain gates, composed configuration and
+secrets, direct operations and code lifetime, multi-plugin manifests, the
+provider entry ABI and loader/manager split, and the optional watcher. Domain
+vocabulary is in [GLOSSARY.md](GLOSSARY.md).

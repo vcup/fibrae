@@ -1,12 +1,29 @@
 # fibrae-kdl
 
-Lossless KDL v2 configuration documents built on the `kdl` crate (strict
-`parse_v2`, span feature, no v1 fallback). Unedited documents render
-byte-identically, including comments, block comments, blank lines, line
-endings, a trailing newline or its absence, quoted identifiers, and escape
-lines. Generic edits preserve untouched formatting. The crate depends only on
-`fibrae-config` and `kdl`.
+Lossless KDL v2 configuration documents, a file store, and the KDL
+configuration adapter built on the `kdl` crate (strict `parse_v2`, span
+feature, no v1 fallback). Unedited documents render byte-identically, including
+comments, block comments, blank lines, line endings, a trailing newline or its
+absence, quoted identifiers, and escape lines. Generic edits preserve untouched
+formatting. The crate depends only on `fibrae-config` and `kdl`.
 
+- The KDL configuration adapter adds `KdlConfigurationFormat`,
+  `KdlConfiguration`, and `SECRET_PLACEHOLDER` on top of the document API:
+  `KdlConfigurationFormat` implements `fibrae_config::ConfigurationFormat` and
+  `KdlConfiguration` implements `ConfigurationCandidate`. It owns the
+  `version 1` root-file header, `include` paths (relative to the including
+  file or absolute; a final `*` component matches same-directory entries in
+  byte order, hidden entries and symlinks included, without recursion), cycle
+  diagnostics, and the include depth limit of 64. Namespace blocks group
+  child namespaces, plugin nodes, and includes; `// namespace: <path>` is an
+  optional line-comment marker recognized only as the first content of a
+  block, ignored on read, and corrected only when saving a file edited through
+  the structured API. Structured edits are format-preserving and target an
+  explicit file; raw edits use caller text and do not rewrite comments. Raw
+  reads replace secret values with the reserved `SECRET_PLACEHOLDER`; an
+  unmodified placeholder is preserved on save and a changed placeholder is
+  rejected unless the caller revealed the secret or used a structured secret
+  edit.
 - `KdlConfigDocument` parses, reads, edits transactionally, renders, and
   reports origins. `KdlConfigStore` is the file-backed `ConfigStore`.
 - `KdlAddress` is a typed address that keeps KDL's two namespaces apart:

@@ -16,7 +16,8 @@ hash changed. A failed recomposition or a failed apply leaves the old
 configuration in place. Notifications are an input to the session, so a host
 can drive it from the watcher or deterministically from a test.
 
-The crate has no configuration-format, UI, network, or Git dependency.
+The crate has no configuration-format, UI, network, or Git dependency, and no
+other crate depends on an OS-notification crate.
 
 ## Build and test
 
