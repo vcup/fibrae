@@ -430,9 +430,17 @@ impl Loader {
       .plugins
       .entry(plugin_id.clone())
       .or_insert_with(PluginRuntime::new);
-    let clearing = choice.is_none();
+    // Clearing the explicit choice falls back to the loaded provider when one
+    // serves the plugin; otherwise the next resolution decides from the
+    // candidates alone.
+    if choice.is_none() {
+      state.effective = state
+        .loaded
+        .as_ref()
+        .map(|loaded| loaded.provider_id.clone());
+    }
     state.choice = choice;
-    self.resolve_effective(plugin_id, clearing);
+    self.resolve_effective(plugin_id, false);
     self.rebuild_registry();
   }
 

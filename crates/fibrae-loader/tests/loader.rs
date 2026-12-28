@@ -1341,17 +1341,7 @@ fn clearing_a_choice_re_resolves_to_conflict_when_several_candidates_remain() {
   loader.register_dynamic_artifact(make_registration(&package2.directory, &package2.key));
   let id = plugin("demo.alpha");
   let chosen = ProviderId::dynamic(ArtifactId::new("demo").expect("id"), id.clone());
-  loader.set_choice(&id, Some(chosen));
-  let report = loader.reconcile(&configurations(vec![(
-    "demo.alpha",
-    singleton_config("one"),
-  )]));
-  assert_eq!(
-    report.outcome(&id).expect("outcome").status,
-    PluginStatus::Loaded
-  );
-  loader.set_choice(&id, None);
-  assert_eq!(loader.effective_provider(&id), None);
+  // Two candidates with no choice and none effective are a conflict.
   let report = loader.reconcile(&configurations(vec![(
     "demo.alpha",
     singleton_config("one"),
@@ -1362,6 +1352,31 @@ fn clearing_a_choice_re_resolves_to_conflict_when_several_candidates_remain() {
       reason: NotLoadedReason::Conflict
     }
   );
+  // Choosing one loads it.
+  loader.set_choice(&id, Some(chosen.clone()));
+  let report = loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("one"),
+  )]));
+  assert_eq!(
+    report.outcome(&id).expect("outcome").status,
+    PluginStatus::Loaded
+  );
+  // Clearing the choice keeps the loaded provider effective.
+  loader.set_choice(&id, None);
+  assert_eq!(loader.effective_provider(&id), Some(chosen));
+  let report = loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("two"),
+  )]));
+  assert_eq!(
+    report.outcome(&id).expect("outcome").status,
+    PluginStatus::Loaded
+  );
+  // Removing the effective candidate re-resolves to the remaining sole one.
+  loader.remove_dynamic_artifact(&ArtifactId::new("demo").expect("id"));
+  let remaining = ProviderId::dynamic(ArtifactId::new("other").expect("id"), id.clone());
+  assert_eq!(loader.effective_provider(&id), Some(remaining));
 }
 
 #[test]
