@@ -255,11 +255,6 @@ fn to_yaml(value: &Value) -> Result<YamlValue, ConfigError> {
     Value::Integer(number) => YamlValue::from(*number),
     Value::Float(number) => YamlValue::from(*number),
     Value::String(text) => YamlValue::from(text.clone()),
-    Value::Redacted => {
-      return Err(ConfigError::Unsupported(
-        "redacted values are display-only and cannot be written".into(),
-      ));
-    }
     Value::Sequence(values) => {
       let mut sequence = Vec::new();
       for value in values {

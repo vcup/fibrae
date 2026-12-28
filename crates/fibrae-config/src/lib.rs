@@ -1,11 +1,36 @@
-//! Format-neutral configuration values, schemas, origins, diagnostics, and edit contracts.
+//! Format-neutral configuration values, plugin schemas, registry, secrets,
+//! hashes, origins, diagnostics, and edit contracts.
 //!
 //! The core abstraction is deliberately independent of any configuration file
 //! format. Format adapters (KDL, YAML, or a host-supplied store) implement
 //! [`ConfigDocument`] and [`ConfigStore`] while preserving their own syntax and
 //! whitespace.
+//!
+//! The crate also owns the configuration-side plugin model: [`PluginId`],
+//! [`PluginRegistry`], [`PluginSchema`], [`SecretView`], and [`struct@Hash`]. It takes
+//! plugin descriptors and schemas as input, so schema validation and registry
+//! classification work without loading artifacts or depending on a loader.
 
 use std::fmt;
+
+mod hash;
+mod plugin;
+mod registry;
+mod schema;
+mod secret;
+
+pub use hash::{
+  Hash, HashError, SECRET_DOMAIN, SEMANTIC_DOMAIN, SemanticHasher, hash_secret, hash_value,
+};
+pub use plugin::{
+  NodeKind, PluginDependency, PluginId, PluginIdError, PluginRegistration, UpdateMode,
+};
+pub use registry::{NodeClass, PluginRegistry, RegistryError};
+pub use schema::{
+  AdditionalFields, FieldPlacement, FieldSchema, FormMeta, PluginSchema, SchemaError, SecretMask,
+  ValueSchema,
+};
+pub use secret::SecretView;
 
 /// Byte range in a source document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,9 +256,6 @@ pub enum Value {
   Float(f64),
   /// String.
   String(String),
-  /// A secret value replaced for display. It carries no original text and
-  /// cannot be written back; a document read returns the real value.
-  Redacted,
   /// Ordered sequence.
   Sequence(Vec<Value>),
   /// Ordered mapping with string keys.
@@ -267,16 +289,6 @@ impl Value {
     }
     Ok(current)
   }
-
-  /// Whether this value or any descendant is a display-only redacted scalar.
-  pub fn contains_redacted(&self) -> bool {
-    match self {
-      Self::Redacted => true,
-      Self::Sequence(values) => values.iter().any(Self::contains_redacted),
-      Self::Mapping(mapping) => mapping.iter().any(|(_, value)| value.contains_redacted()),
-      _ => false,
-    }
-  }
 }
 
 /// Severity of a configuration diagnostic.
@@ -289,9 +301,9 @@ pub enum Severity {
   Warning,
 }
 
-/// Stable diagnostic codes used by the generic schema layer.
+/// Stable diagnostic codes used by configuration, schema, and adapter layers.
 pub mod codes {
-  /// A required field is missing.
+  /// A required value is missing.
   pub const REQUIRED: &str = "required";
   /// A value has the wrong type.
   pub const TYPE: &str = "type";
@@ -301,9 +313,37 @@ pub mod codes {
   pub const RANGE: &str = "range";
   /// A sequence length constraint failed.
   pub const LENGTH: &str = "length";
+  /// A file header version is missing or unsupported.
+  pub const VERSION: &str = "version";
+  /// An include path, placement, or target is invalid.
+  pub const INCLUDE: &str = "include";
+  /// An include cycle was skipped.
+  pub const CYCLE: &str = "cycle";
+  /// Namespace structure or a namespace marker is invalid.
+  pub const NAMESPACE: &str = "namespace";
+  /// A node kind or its positional arguments are invalid.
+  pub const NODE_KIND: &str = "node_kind";
+  /// A dictionary instance ID is invalid.
+  pub const INSTANCE: &str = "instance";
+  /// A configuration field is invalid.
+  pub const FIELD: &str = "field";
+  /// One field was written as both a property and a child node.
+  pub const BOTH_FORMS: &str = "both_forms";
+  /// A secret placeholder or secret edit is invalid.
+  pub const SECRET: &str = "secret";
+  /// An explicit include path does not exist or is not a file.
+  pub const MISSING_FILE: &str = "missing_file";
+  /// The include depth limit was exceeded.
+  pub const DEPTH: &str = "depth";
+  /// A raw secret placeholder was changed without reveal.
+  pub const PLACEHOLDER: &str = "placeholder";
+  /// A structured edit is invalid for its target.
+  pub const INVALID_EDIT: &str = "invalid_edit";
 }
 
-/// A format-neutral validation diagnostic.
+/// A format-neutral configuration diagnostic.
+///
+/// Diagnostics never contain secret values or complete configuration values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Diagnostic {
@@ -311,10 +351,17 @@ pub struct Diagnostic {
   pub code: String,
   /// Human-readable explanation.
   pub message: String,
+  /// File the diagnostic refers to, when known.
+  #[cfg_attr(feature = "serde", serde(default))]
+  pub file: Option<std::path::PathBuf>,
+  /// Source range, when available.
+  #[cfg_attr(feature = "serde", serde(default))]
+  pub span: Option<Span>,
   /// Path of the offending value.
   pub path: ConfigPath,
-  /// Source range, when available.
-  pub span: Option<Span>,
+  /// Plugin ID the diagnostic belongs to, when known.
+  #[cfg_attr(feature = "serde", serde(default))]
+  pub plugin_id: Option<PluginId>,
   /// Severity.
   pub severity: Severity,
 }
@@ -325,10 +372,38 @@ impl Diagnostic {
     Self {
       code: code.into(),
       message: message.into(),
-      path,
+      file: None,
       span: None,
+      path,
+      plugin_id: None,
       severity: Severity::Error,
     }
+  }
+
+  /// Create a warning diagnostic.
+  pub fn warning(code: impl Into<String>, path: ConfigPath, message: impl Into<String>) -> Self {
+    Self {
+      severity: Severity::Warning,
+      ..Self::error(code, path, message)
+    }
+  }
+
+  /// Attach the file the diagnostic refers to.
+  pub fn with_file(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+    self.file = Some(file.into());
+    self
+  }
+
+  /// Attach a source span.
+  pub fn with_span(mut self, span: Span) -> Self {
+    self.span = Some(span);
+    self
+  }
+
+  /// Attach the plugin ID the diagnostic belongs to.
+  pub fn with_plugin_id(mut self, plugin_id: PluginId) -> Self {
+    self.plugin_id = Some(plugin_id);
+    self
   }
 }
 
@@ -383,336 +458,6 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
-
-/// A schema for generic configuration values.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
-pub enum Schema {
-  /// Any value is accepted.
-  Any,
-  /// Only null is accepted.
-  Null,
-  /// Only a boolean is accepted.
-  Bool,
-  /// An integer, optionally bounded.
-  Integer {
-    /// Inclusive minimum.
-    #[cfg_attr(feature = "serde", serde(default))]
-    min: Option<i64>,
-    /// Inclusive maximum.
-    #[cfg_attr(feature = "serde", serde(default))]
-    max: Option<i64>,
-  },
-  /// A float, optionally bounded.
-  Float {
-    /// Inclusive minimum.
-    #[cfg_attr(feature = "serde", serde(default))]
-    min: Option<f64>,
-    /// Inclusive maximum.
-    #[cfg_attr(feature = "serde", serde(default))]
-    max: Option<f64>,
-  },
-  /// A string, optionally bounded by byte length.
-  String {
-    /// Minimum byte length.
-    #[cfg_attr(feature = "serde", serde(default))]
-    min_len: Option<usize>,
-    /// Maximum byte length.
-    #[cfg_attr(feature = "serde", serde(default))]
-    max_len: Option<usize>,
-  },
-  /// A sequence with an item schema and optional length bounds.
-  Sequence {
-    /// Schema for every item.
-    items: Box<Schema>,
-    /// Minimum length.
-    #[cfg_attr(feature = "serde", serde(default))]
-    min_len: Option<usize>,
-    /// Maximum length.
-    #[cfg_attr(feature = "serde", serde(default))]
-    max_len: Option<usize>,
-  },
-  /// A mapping with declared fields and an unknown-field policy.
-  Mapping {
-    /// Declared fields.
-    #[cfg_attr(feature = "serde", serde(default))]
-    fields: Vec<Field>,
-    /// Unknown-field policy.
-    #[cfg_attr(feature = "serde", serde(default))]
-    additional: AdditionalFields,
-  },
-  /// A value whose shape is intentionally unspecified.
-  Opaque,
-}
-
-/// A declared mapping field.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Field {
-  /// Field name.
-  pub name: String,
-  /// Field schema.
-  pub schema: Schema,
-  /// Whether the field must be present.
-  #[cfg_attr(feature = "serde", serde(default))]
-  pub required: bool,
-  /// Whether the value must be redacted in reads and reports.
-  #[cfg_attr(feature = "serde", serde(default))]
-  pub secret: bool,
-  /// Whether lower-priority writers, such as user or environment layers,
-  /// must not change this field. Informational for hosts; validation does
-  /// not enforce precedence.
-  #[cfg_attr(feature = "serde", serde(default))]
-  pub protected: bool,
-  /// Default value, informational for hosts.
-  #[cfg_attr(feature = "serde", serde(default))]
-  pub default: Option<Value>,
-  /// Human-readable description.
-  #[cfg_attr(feature = "serde", serde(default))]
-  pub description: Option<String>,
-}
-
-impl Field {
-  /// A field with no constraints beyond its schema.
-  pub fn new(name: impl Into<String>, schema: Schema) -> Self {
-    Self {
-      name: name.into(),
-      schema,
-      required: false,
-      secret: false,
-      protected: false,
-      default: None,
-      description: None,
-    }
-  }
-
-  /// Mark the field required.
-  pub fn required(mut self) -> Self {
-    self.required = true;
-    self
-  }
-
-  /// Mark the field secret.
-  pub fn secret(mut self) -> Self {
-    self.secret = true;
-    self
-  }
-
-  /// Mark the field protected from lower-priority writers.
-  pub fn protected(mut self) -> Self {
-    self.protected = true;
-    self
-  }
-}
-
-/// Policy for mapping keys that are not declared as fields.
-#[derive(Clone, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
-pub enum AdditionalFields {
-  /// Accept and ignore unknown keys.
-  #[default]
-  Allow,
-  /// Report unknown keys.
-  Deny,
-  /// Validate unknown values against a schema.
-  Schema(Box<Schema>),
-}
-
-impl Schema {
-  /// Validate a value, returning generic diagnostics.
-  pub fn validate(&self, value: &Value) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    validate_at(self, value, &ConfigPath::empty(), &mut diagnostics);
-    diagnostics
-  }
-
-  /// Redact values declared secret by this schema.
-  pub fn redact(&self, value: &Value) -> Value {
-    match (self, value) {
-      (Self::Mapping { fields, .. }, Value::Mapping(mapping)) => {
-        let mut redacted = Mapping::new();
-        for (key, value) in mapping.iter() {
-          if let Some(field) = fields.iter().find(|field| field.name == key) {
-            if field.secret {
-              redacted.insert(key, Value::Redacted);
-            } else {
-              redacted.insert(key, field.schema.redact(value));
-            }
-          } else {
-            redacted.insert(key, value.clone());
-          }
-        }
-        Value::Mapping(redacted)
-      }
-      (Self::Sequence { items, .. }, Value::Sequence(values)) => {
-        Value::Sequence(values.iter().map(|value| items.redact(value)).collect())
-      }
-      _ => value.clone(),
-    }
-  }
-}
-
-fn validate_at(
-  schema: &Schema,
-  value: &Value,
-  path: &ConfigPath,
-  diagnostics: &mut Vec<Diagnostic>,
-) {
-  if matches!(value, Value::Redacted) {
-    // A redacted scalar stands for a value the schema already accepted.
-    // It carries no text to validate and is never written back.
-    return;
-  }
-  match schema {
-    Schema::Any | Schema::Opaque => {}
-    Schema::Null => {
-      if !matches!(value, Value::Null) {
-        diagnostics.push(Diagnostic::error(
-          codes::TYPE,
-          path.clone(),
-          "expected null",
-        ));
-      }
-    }
-    Schema::Bool => {
-      if !matches!(value, Value::Bool(_)) {
-        diagnostics.push(Diagnostic::error(
-          codes::TYPE,
-          path.clone(),
-          "expected boolean",
-        ));
-      }
-    }
-    Schema::Integer { min, max } => {
-      let Value::Integer(number) = value else {
-        diagnostics.push(Diagnostic::error(
-          codes::TYPE,
-          path.clone(),
-          "expected integer",
-        ));
-        return;
-      };
-      if min.is_some_and(|min| *number < min) || max.is_some_and(|max| *number > max) {
-        diagnostics.push(Diagnostic::error(
-          codes::RANGE,
-          path.clone(),
-          "integer is outside the allowed range",
-        ));
-      }
-    }
-    Schema::Float { min, max } => {
-      let number = match value {
-        Value::Float(number) => *number,
-        Value::Integer(number) => *number as f64,
-        _ => {
-          diagnostics.push(Diagnostic::error(
-            codes::TYPE,
-            path.clone(),
-            "expected number",
-          ));
-          return;
-        }
-      };
-      if min.is_some_and(|min| number < min) || max.is_some_and(|max| number > max) {
-        diagnostics.push(Diagnostic::error(
-          codes::RANGE,
-          path.clone(),
-          "number is outside the allowed range",
-        ));
-      }
-    }
-    Schema::String { min_len, max_len } => {
-      let Value::String(text) = value else {
-        diagnostics.push(Diagnostic::error(
-          codes::TYPE,
-          path.clone(),
-          "expected string",
-        ));
-        return;
-      };
-      if min_len.is_some_and(|min| text.len() < min) || max_len.is_some_and(|max| text.len() > max)
-      {
-        diagnostics.push(Diagnostic::error(
-          codes::RANGE,
-          path.clone(),
-          "string length is outside the allowed range",
-        ));
-      }
-    }
-    Schema::Sequence {
-      items,
-      min_len,
-      max_len,
-    } => {
-      let Value::Sequence(values) = value else {
-        diagnostics.push(Diagnostic::error(
-          codes::TYPE,
-          path.clone(),
-          "expected sequence",
-        ));
-        return;
-      };
-      if min_len.is_some_and(|min| values.len() < min)
-        || max_len.is_some_and(|max| values.len() > max)
-      {
-        diagnostics.push(Diagnostic::error(
-          codes::LENGTH,
-          path.clone(),
-          "sequence length is outside the allowed range",
-        ));
-      }
-      for (index, item) in values.iter().enumerate() {
-        validate_at(items, item, &path.clone().then_index(index), diagnostics);
-      }
-    }
-    Schema::Mapping { fields, additional } => {
-      let Value::Mapping(mapping) = value else {
-        diagnostics.push(Diagnostic::error(
-          codes::TYPE,
-          path.clone(),
-          "expected mapping",
-        ));
-        return;
-      };
-      for field in fields {
-        match mapping.get(&field.name) {
-          Some(field_value) => {
-            validate_at(
-              &field.schema,
-              field_value,
-              &path.clone().then_key(&field.name),
-              diagnostics,
-            );
-          }
-          None if field.required => diagnostics.push(Diagnostic::error(
-            codes::REQUIRED,
-            path.clone().then_key(&field.name),
-            format!("required field `{}` is missing", field.name),
-          )),
-          None => {}
-        }
-      }
-      for (key, unknown) in mapping.iter() {
-        if fields.iter().any(|field| field.name == key) {
-          continue;
-        }
-        match additional {
-          AdditionalFields::Allow => {}
-          AdditionalFields::Deny => diagnostics.push(Diagnostic::error(
-            codes::UNKNOWN_FIELD,
-            path.clone().then_key(key),
-            format!("unknown field `{key}`"),
-          )),
-          AdditionalFields::Schema(schema) => {
-            validate_at(schema, unknown, &path.clone().then_key(key), diagnostics);
-          }
-        }
-      }
-    }
-  }
-}
 
 /// One edit against a generic configuration document.
 #[derive(Clone, Debug, PartialEq)]
@@ -953,10 +698,6 @@ mod serde_impls {
         Self::Integer(value) => serializer.serialize_i64(*value),
         Self::Float(value) => serializer.serialize_f64(*value),
         Self::String(value) => serializer.serialize_str(value),
-        // A redacted scalar is display-only. It serializes as the marker
-        // string so reports and diagnostics never expose a secret, and a
-        // deserializer produces a plain string (see `Schema::redact`).
-        Self::Redacted => serializer.serialize_str("<redacted>"),
         Self::Sequence(values) => values.serialize(serializer),
         Self::Mapping(mapping) => mapping.serialize(serializer),
       }
@@ -1113,104 +854,6 @@ mod tests {
   }
 
   #[test]
-  fn validation_reports_required_unknown_and_type_errors() {
-    let schema = Schema::Mapping {
-      fields: vec![
-        Field::new(
-          "name",
-          Schema::String {
-            min_len: None,
-            max_len: None,
-          },
-        )
-        .required(),
-        Field::new(
-          "count",
-          Schema::Integer {
-            min: Some(0),
-            max: None,
-          },
-        ),
-      ],
-      additional: AdditionalFields::Deny,
-    };
-    let value = mapping(vec![
-      ("count", Value::String("not an integer".into())),
-      ("extra", Value::Null),
-    ]);
-    let diagnostics = schema.validate(&value);
-    assert!(
-      diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == codes::REQUIRED)
-    );
-    assert!(
-      diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == codes::TYPE)
-    );
-    assert!(
-      diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == codes::UNKNOWN_FIELD)
-    );
-  }
-
-  #[test]
-  fn secrets_are_redacted_recursively() {
-    let schema = Schema::Mapping {
-      fields: vec![
-        Field::new(
-          "token",
-          Schema::String {
-            min_len: None,
-            max_len: None,
-          },
-        )
-        .secret(),
-        Field::new(
-          "nested",
-          Schema::Mapping {
-            fields: vec![
-              Field::new(
-                "password",
-                Schema::String {
-                  min_len: None,
-                  max_len: None,
-                },
-              )
-              .secret(),
-            ],
-            additional: AdditionalFields::Allow,
-          },
-        ),
-      ],
-      additional: AdditionalFields::Allow,
-    };
-    let value = mapping(vec![
-      ("token", Value::String("hunter2".into())),
-      (
-        "nested",
-        mapping(vec![("password", Value::String("also-secret".into()))]),
-      ),
-    ]);
-    let redacted = schema.redact(&value);
-    assert_eq!(
-      redacted.get(&ConfigPath::key("token")),
-      Ok(&Value::Redacted)
-    );
-    assert_eq!(
-      redacted.get(&ConfigPath::keys(["nested", "password"])),
-      Ok(&Value::Redacted)
-    );
-    assert!(redacted.contains_redacted());
-    assert!(!value.contains_redacted());
-    // A redacted scalar stands for a value the schema already accepted, so a
-    // report can be validated again without a false type error.
-    assert!(schema.validate(&redacted).is_empty());
-  }
-
-  #[test]
   fn paths_display_and_parents_are_stable() {
     let path = ConfigPath::key("servers").then_index(2).then_key("host");
     assert_eq!(path.to_string(), "servers[2].host");
@@ -1223,64 +866,16 @@ mod tests {
 
   #[cfg(feature = "serde")]
   #[test]
-  fn schema_and_values_round_trip_through_serde_json() {
-    let schema = Schema::Mapping {
-      fields: vec![
-        Field::new(
-          "port",
-          Schema::Integer {
-            min: Some(1),
-            max: Some(65535),
-          },
-        )
-        .required(),
-      ],
-      additional: AdditionalFields::Deny,
-    };
-    let json = serde_json::to_string(&schema).expect("schema serializes");
-    let decoded: Schema = serde_json::from_str(&json).expect("schema deserializes");
-    assert_eq!(decoded, schema);
-
+  fn values_and_edits_round_trip_through_serde_json() {
     let value = mapping(vec![("port", Value::Integer(8080))]);
     let json = serde_json::to_string(&value).expect("value serializes");
     let decoded: Value = serde_json::from_str(&json).expect("value deserializes");
     assert_eq!(decoded, value);
-
-    // A redacted scalar serializes as the marker string and deserializes as a
-    // plain string; it never round-trips back into a secret value.
-    assert_eq!(
-      serde_json::to_string(&Value::Redacted).expect("redacted serializes"),
-      "\"<redacted>\""
-    );
-    assert_eq!(
-      serde_json::from_str::<Value>("\"<redacted>\"").expect("marker deserializes"),
-      Value::String("<redacted>".into())
-    );
 
     let edit = ConfigEdit::set(ConfigPath::keys(["nested", "port"]), Value::Integer(8080));
     let json = serde_json::to_string(&edit).expect("edit serializes");
     assert!(json.contains("\"edit\":\"set\""), "{json}");
     let decoded: ConfigEdit = serde_json::from_str(&json).expect("edit deserializes");
     assert_eq!(decoded, edit);
-
-    // Protected is informational and optional in serialized schemas. Older
-    // manifests without the flag still deserialize, and a protected field
-    // round-trips without changing validation.
-    let legacy: Field =
-      serde_json::from_str("{\"name\":\"port\",\"schema\":{\"type\":\"integer\"}}")
-        .expect("legacy field deserializes");
-    assert!(!legacy.protected);
-    let protected = Field::new(
-      "name",
-      Schema::String {
-        min_len: None,
-        max_len: None,
-      },
-    )
-    .protected();
-    let json = serde_json::to_string(&protected).expect("protected field serializes");
-    assert!(json.contains("\"protected\":true"), "{json}");
-    let decoded: Field = serde_json::from_str(&json).expect("protected field deserializes");
-    assert_eq!(decoded, protected);
   }
 }

@@ -17,6 +17,7 @@ default = []
 serde = ["dep:serde"]
 
 [dependencies]
+blake3 = { workspace = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]

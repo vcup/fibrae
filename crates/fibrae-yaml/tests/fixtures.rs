@@ -1284,20 +1284,6 @@ fn failed_edits_roll_back_every_change_in_the_transaction() {
   let mut document = assert_round_trip(COMMENTS);
   let error = document
     .apply(&[
-      ConfigEdit::set(ConfigPath::key("a"), Value::Integer(10)),
-      ConfigEdit::set(ConfigPath::key("b"), Value::Redacted),
-    ])
-    .expect_err("redacted values cannot be written");
-  assert_eq!(error.code(), "unsupported");
-  assert_eq!(
-    document.render(),
-    COMMENTS,
-    "no edit in the failed call may commit"
-  );
-
-  let mut document = assert_round_trip(COMMENTS);
-  let error = document
-    .apply(&[
       ConfigEdit::remove(ConfigPath::key("missing")),
       ConfigEdit::set(ConfigPath::key("a"), Value::Integer(10)),
     ])

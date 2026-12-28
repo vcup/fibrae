@@ -109,7 +109,7 @@ fn normal_dependencies_are_the_reviewed_set() {
   let normal = dependency_names(package, &["normal", "build"]);
   assert_eq!(
     normal,
-    BTreeSet::from(["serde".to_owned()]),
+    BTreeSet::from(["blake3".to_owned(), "serde".to_owned()]),
     "{CRATE} normal dependencies changed"
   );
 }
