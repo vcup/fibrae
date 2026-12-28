@@ -135,13 +135,8 @@ impl ProviderInstance for AbiProviderInstance {
     let bytes = encode_generic(&config);
     let mut error = AbiString::empty();
     // SAFETY: the handle came from this entry's load and is still live.
-    let status = unsafe {
-      (self.entry.configure)(
-        self.handle,
-        ByteSlice::from_slice(&bytes),
-        &raw mut error,
-      )
-    };
+    let status =
+      unsafe { (self.entry.configure)(self.handle, ByteSlice::from_slice(&bytes), &raw mut error) };
     if status == STATUS_OK {
       Ok(())
     } else {
@@ -156,13 +151,8 @@ impl ProviderInstance for AbiProviderInstance {
     let bytes = encode_generic(&config);
     let mut error = AbiString::empty();
     // SAFETY: the handle came from this entry's load and is still live.
-    let status = unsafe {
-      (self.entry.reload)(
-        self.handle,
-        ByteSlice::from_slice(&bytes),
-        &raw mut error,
-      )
-    };
+    let status =
+      unsafe { (self.entry.reload)(self.handle, ByteSlice::from_slice(&bytes), &raw mut error) };
     if status == STATUS_OK {
       Ok(())
     } else {

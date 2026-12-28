@@ -1,22 +1,26 @@
 //! Loader state, provider resolution, reconciliation, reload polling, and
 //! code-handle lifetime.
 
+#![expect(
+  clippy::expect_used,
+  reason = "loader invariants hold plugin state for every plugin it resolves; a missing entry is unrecoverable"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use fibrae_abi::{ArtifactId, GenericValue};
 use fibrae_artifacts::{ArtifactDescriptor, ArtifactError, ArtifactHost, CodeHandle};
-use fibrae_config::{
-  PluginId, PluginRegistration, PluginRegistry, Severity, UpdateMode,
-};
+use fibrae_config::{PluginId, PluginRegistration, PluginRegistry, Severity, UpdateMode};
 use semver::{Version, VersionReq};
 
 use crate::abi_adapter::AbiProvider;
 use crate::types::{
   BuiltinArtifact, DynamicArtifactRegistration, EffectiveConfigurations, LoaderArtifactView,
   LoaderConfig, LoaderDiagnostic, LoaderReport, NotLoadedReason, PluginAction, PluginConfigInput,
-  PluginOutcome, PluginStatus, PluginView, Provider, ProviderCandidate, ProviderError, ProviderHost,
-  ProviderId, ProviderInstance, ProviderObservation, ProviderSource, ReloadStatus, UnloadStatus,
+  PluginOutcome, PluginStatus, PluginView, Provider, ProviderCandidate, ProviderError,
+  ProviderHost, ProviderId, ProviderInstance, ProviderObservation, ProviderSource, ReloadStatus,
+  UnloadStatus,
 };
 
 /// Stable diagnostic codes reported by the loader.
@@ -112,6 +116,7 @@ pub struct Loader {
   plugins: BTreeMap<PluginId, PluginRuntime>,
   artifact_errors: BTreeMap<ArtifactId, ArtifactError>,
   diagnostics: Vec<LoaderDiagnostic>,
+  reported_diagnostics: usize,
   code: BTreeMap<(ArtifactId, Version), CodeState>,
   registry: PluginRegistry,
 }
@@ -138,6 +143,7 @@ impl Loader {
       plugins: BTreeMap::new(),
       artifact_errors: BTreeMap::new(),
       diagnostics: Vec::new(),
+      reported_diagnostics: 0,
       code: BTreeMap::new(),
       registry: PluginRegistry::default(),
     };
@@ -234,8 +240,14 @@ impl Loader {
       if let Some(registration) = self.dynamics.remove(&key) {
         for plugin in &registration.manifest.plugins {
           if let Some(state) = self.plugins.get(&plugin.id)
-            && (state.loaded.as_ref().is_some_and(|loaded| loaded.provider_id.artifact == *id)
-              || state.retained.iter().any(|retained| retained.provider_id.artifact == *id))
+            && (state
+              .loaded
+              .as_ref()
+              .is_some_and(|loaded| loaded.provider_id.artifact == *id)
+              || state
+                .retained
+                .iter()
+                .any(|retained| retained.provider_id.artifact == *id))
           {
             let outcome = self.release_plugin(&plugin.id);
             outcomes.push(self.release_outcome(&plugin.id, outcome, PluginAction::Unloaded));
@@ -362,7 +374,9 @@ impl Loader {
       let outcome = self.reconcile_plugin(&plugin_id, configurations.get(&plugin_id));
       report.outcomes.push(outcome);
     }
-    report.outcomes.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
+    report
+      .outcomes
+      .sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
     self.rebuild_registry();
     report.restart_required = self.plugins.values().any(|state| state.restart_required);
     report.recovery_required = self.plugins.values().any(|state| state.recovery_required);
@@ -413,7 +427,11 @@ impl Loader {
       } else {
         PluginOutcome::new(&plugin_id, PluginAction::Unchanged, status)
       };
-      outcome.reload = Some(reload_status(&plugin_id, &reload.observation, reload.completed));
+      outcome.reload = Some(reload_status(
+        &plugin_id,
+        &reload.observation,
+        reload.completed,
+      ));
       outcome.restart_required = observation.restart_required;
       outcome.recovery_required = observation.recovery_required;
       report.outcomes.push(outcome);
@@ -426,10 +444,12 @@ impl Loader {
 
   /// Whether any provider reload is in progress.
   pub fn in_progress(&self) -> bool {
-    self
-      .plugins
-      .values()
-      .any(|state| state.reload.as_ref().is_some_and(|reload| !reload.completed))
+    self.plugins.values().any(|state| {
+      state
+        .reload
+        .as_ref()
+        .is_some_and(|reload| !reload.completed)
+    })
   }
 
   /// Read-only plugin views in plugin-ID order.
@@ -452,7 +472,12 @@ impl Loader {
           plugin_id: plugin_id.clone(),
           node_kind: effective_candidate
             .map(|candidate| candidate.node_kind)
-            .or_else(|| state.candidates.first().map(|candidate| candidate.node_kind)),
+            .or_else(|| {
+              state
+                .candidates
+                .first()
+                .map(|candidate| candidate.node_kind)
+            }),
           status: state.status,
           effective_provider: state.effective.clone(),
           candidates: state.candidates.clone(),
@@ -555,11 +580,8 @@ impl Loader {
   // --- internals -------------------------------------------------------
 
   fn take_new_diagnostics(&mut self) -> Vec<LoaderDiagnostic> {
-    let mut fresh = Vec::new();
-    for state in self.plugins.values_mut() {
-      let _ = state;
-    }
-    fresh.extend(std::mem::take(&mut self.diagnostics));
+    let fresh = self.diagnostics[self.reported_diagnostics..].to_vec();
+    self.reported_diagnostics = self.diagnostics.len();
     fresh
   }
 
@@ -573,9 +595,10 @@ impl Loader {
         || !state.enabled
         || state.choice.is_some()
         || state.recovery_required
-        || state.status != PluginStatus::NotLoaded {
-          reason: NotLoadedReason::Missing,
-        };
+        || state.status
+          != PluginStatus::NotLoaded {
+            reason: NotLoadedReason::Missing,
+          };
       keep
         || self.builtins.iter().any(|artifact| {
           artifact
@@ -633,10 +656,12 @@ impl Loader {
       .plugins
       .values()
       .flat_map(|state| {
-        state
-          .candidates
-          .iter()
-          .flat_map(|candidate| candidate.dependencies.iter().map(|dependency| dependency.id.clone()))
+        state.candidates.iter().flat_map(|candidate| {
+          candidate
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.id.clone())
+        })
       })
       .collect();
     for dependency_id in dependency_ids {
@@ -664,35 +689,28 @@ impl Loader {
     // candidate's node kind and schema (the first candidate when none is
     // effective). Dependency IDs are registered too, so composition can
     // classify them as known IDs even without a provider.
-    let entries: Vec<(PluginId, PluginRegistration)> = self
-      .plugins
-      .iter()
-      .map(|(plugin_id, state)| {
-        let effective = state.effective.as_ref().and_then(|effective| {
-          state
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == effective)
-        });
-        let first = effective.or_else(|| state.candidates.first());
-        if first.is_none() {
-          return None;
-        }
-        let registration = PluginRegistration {
+    let mut entries: Vec<(PluginId, PluginRegistration)> = Vec::new();
+    for (plugin_id, state) in &self.plugins {
+      let effective = state.effective.as_ref().and_then(|effective| {
+        state
+          .candidates
+          .iter()
+          .find(|candidate| &candidate.id == effective)
+      });
+      let Some(first) = effective.or_else(|| state.candidates.first()) else {
+        continue;
+      };
+      entries.push((
+        plugin_id.clone(),
+        PluginRegistration {
           id: plugin_id.clone(),
-          node_kind: first.map(|candidate| candidate.node_kind),
+          node_kind: Some(first.node_kind),
           schema: effective.map(|candidate| candidate.schema.clone()),
-          dependencies: first
-            .map(|candidate| candidate.dependencies.clone())
-            .unwrap_or_default(),
-          conflicts: first
-            .map(|candidate| candidate.conflicts.clone())
-            .unwrap_or_default(),
-        };
-        Some((plugin_id.clone(), registration))
-      })
-      .flatten()
-      .collect();
+          dependencies: first.dependencies.clone(),
+          conflicts: first.conflicts.clone(),
+        },
+      ));
+    }
     for (plugin_id, registration) in entries {
       if let Err(error) = registry.register(registration) {
         diagnostics.push(LoaderDiagnostic {
@@ -715,9 +733,10 @@ impl Loader {
         || !state.retained.is_empty()
         || state.choice.is_some()
         || state.recovery_required
-        || state.status != PluginStatus::NotLoaded {
-          reason: NotLoadedReason::Missing,
-        }
+        || state.status
+          != PluginStatus::NotLoaded {
+            reason: NotLoadedReason::Missing,
+          }
     });
   }
 
@@ -844,7 +863,10 @@ impl Loader {
       else {
         return Some(NotLoadedReason::DependencyMissing);
       };
-      if !requirement_matches(&dependency.requirement, &dependency_candidate.artifact_version) {
+      if !requirement_matches(
+        &dependency.requirement,
+        &dependency_candidate.artifact_version,
+      ) {
         return Some(NotLoadedReason::DependencyMissing);
       }
     }
@@ -893,11 +915,23 @@ impl Loader {
     {
       let release = self.release_plugin(plugin_id);
       if release.recovery_required {
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
-        let status = PluginStatus::NotLoaded {
-          reason: NotLoadedReason::RecoveryRequired,
+        let serving = self
+          .plugins
+          .get(plugin_id)
+          .is_some_and(|state| state.loaded.is_some());
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
+        let status = if serving {
+          state.status = PluginStatus::Loaded;
+          PluginStatus::Loaded
+        } else {
+          state.status = PluginStatus::NotLoaded {
+            reason: NotLoadedReason::RecoveryRequired,
+          };
+          state.status
         };
-        state.status = status;
         let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Failed, status);
         outcome.message = release.message;
         outcome.recovery_required = true;
@@ -918,7 +952,10 @@ impl Loader {
     if !enabled {
       if has_loaded {
         let release = self.release_plugin(plugin_id);
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
         let status = if release.recovery_required {
           state.recovery_required = true;
           PluginStatus::NotLoaded {
@@ -943,7 +980,10 @@ impl Loader {
         outcome.recovery_required = release.recovery_required;
         return outcome;
       }
-      let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+      let state = self
+        .plugins
+        .get_mut(plugin_id)
+        .expect("plugin state exists");
       let status = if state.recovery_required {
         PluginStatus::NotLoaded {
           reason: NotLoadedReason::RecoveryRequired,
@@ -959,7 +999,10 @@ impl Loader {
     if let Some(reason) = self.evaluate_block_reason(plugin_id) {
       if has_loaded {
         let release = self.release_plugin(plugin_id);
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
         let status = if release.recovery_required {
           state.recovery_required = true;
           PluginStatus::NotLoaded {
@@ -982,7 +1025,10 @@ impl Loader {
         outcome.recovery_required = release.recovery_required;
         return outcome;
       }
-      let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+      let state = self
+        .plugins
+        .get_mut(plugin_id)
+        .expect("plugin state exists");
       state.status = PluginStatus::NotLoaded { reason };
       return PluginOutcome::new(
         plugin_id,
@@ -1018,9 +1064,7 @@ impl Loader {
         .or_else(|| self.plugins[plugin_id].candidates.first())
       {
         // A provider with no configuration input receives its schema defaults.
-        Some(candidate) => {
-          crate::convert::generic_from_config(&candidate.schema.default_value())
-        }
+        Some(candidate) => crate::convert::generic_from_config(&candidate.schema.default_value()),
         None => GenericValue::Null,
       },
     };
@@ -1036,7 +1080,10 @@ impl Loader {
       .as_ref()
       .map(|loaded| loaded.config.clone());
     if current_config.as_ref() == Some(&config) {
-      let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+      let state = self
+        .plugins
+        .get_mut(plugin_id)
+        .expect("plugin state exists");
       state.status = PluginStatus::Loaded;
       return PluginOutcome::new(plugin_id, PluginAction::Unchanged, PluginStatus::Loaded);
     }
@@ -1066,13 +1113,20 @@ impl Loader {
   fn handle_invalid_config(&mut self, plugin_id: &PluginId) -> PluginOutcome {
     let has_loaded = self.plugins[plugin_id].loaded.is_some();
     if has_loaded {
-      let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+      let state = self
+        .plugins
+        .get_mut(plugin_id)
+        .expect("plugin state exists");
       state.status = PluginStatus::Loaded;
-      let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Unchanged, PluginStatus::Loaded);
+      let mut outcome =
+        PluginOutcome::new(plugin_id, PluginAction::Unchanged, PluginStatus::Loaded);
       outcome.message = Some("configuration is invalid; keeping the active provider".to_owned());
       return outcome;
     }
-    let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+    let state = self
+      .plugins
+      .get_mut(plugin_id)
+      .expect("plugin state exists");
     let status = PluginStatus::NotLoaded {
       reason: NotLoadedReason::LoadFailed,
     };
@@ -1100,7 +1154,10 @@ impl Loader {
             outcome.message = release.message;
           }
         }
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
         state.loaded = Some(loaded);
         state.effective = Some(candidate.id.clone());
         state.status = PluginStatus::Loaded;
@@ -1116,20 +1173,27 @@ impl Loader {
       Err((reason, error)) => {
         if old_loaded {
           // A failed provider switch leaves the old provider effective.
-          let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+          let state = self
+            .plugins
+            .get_mut(plugin_id)
+            .expect("plugin state exists");
           state.effective = state
             .loaded
             .as_ref()
             .map(|loaded| loaded.provider_id.clone());
           state.status = PluginStatus::Loaded;
-          let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Failed, PluginStatus::Loaded);
+          let mut outcome =
+            PluginOutcome::new(plugin_id, PluginAction::Failed, PluginStatus::Loaded);
           outcome.message = Some(error.message);
           outcome.restart_required = error.restart_required;
           outcome.recovery_required = error.recovery_required;
           return outcome;
         }
         let status = PluginStatus::NotLoaded { reason };
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
         state.status = status;
         state.restart_required = reason == NotLoadedReason::RestartRequired;
         let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Failed, status);
@@ -1150,7 +1214,10 @@ impl Loader {
     });
     match result {
       Some(Ok(())) => {
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
         if let Some(loaded) = state.loaded.as_mut() {
           loaded.config = config;
         }
@@ -1178,7 +1245,10 @@ impl Loader {
     });
     match result {
       Some(Ok(())) => {
-        let state = self.plugins.get_mut(plugin_id).expect("plugin state exists");
+        let state = self
+          .plugins
+          .get_mut(plugin_id)
+          .expect("plugin state exists");
         // The provider owns the handoff; readiness is observed through poll,
         // never inferred or timed out here.
         let observation = ProviderObservation::idle("");
@@ -1189,7 +1259,8 @@ impl Loader {
           completed: false,
         });
         state.status = PluginStatus::Loaded;
-        let mut outcome = PluginOutcome::new(plugin_id, PluginAction::Reloaded, PluginStatus::Loaded);
+        let mut outcome =
+          PluginOutcome::new(plugin_id, PluginAction::Reloaded, PluginStatus::Loaded);
         outcome.reload = Some(reload);
         outcome
       }
@@ -1295,10 +1366,10 @@ impl Loader {
             ProviderError::restart_required("provider requires a process restart"),
           ));
         }
-        if let Some(key) = &code_key {
-          if let Some(state) = self.code.get_mut(key) {
-            state.holders += 1;
-          }
+        if let Some(key) = &code_key
+          && let Some(state) = self.code.get_mut(key)
+        {
+          state.holders += 1;
         }
         Ok(LoadedProvider {
           provider_id: candidate.id.clone(),
@@ -1358,10 +1429,7 @@ impl Loader {
   }
 
   fn release_unused_code(&mut self, key: &(ArtifactId, Version)) {
-    let unused = self
-      .code
-      .get(key)
-      .is_some_and(|state| state.holders == 0);
+    let unused = self.code.get(key).is_some_and(|state| state.holders == 0);
     if unused && let Some(state) = self.code.remove(key) {
       let _ = state.base.release();
     }
