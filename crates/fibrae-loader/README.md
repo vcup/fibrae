@@ -24,5 +24,4 @@ The crate has no configuration-format, UI, network, or Git dependency.
 cargo test -p fibrae-loader --offline
 ```
 
-See `docs/DESIGN.md` section 7 and the ADRs under `docs/adr/` for design context.
-
+See the crate documentation (`cargo doc -p fibrae-loader --open`) and the ADRs under `docs/adr/` for design context.
