@@ -497,7 +497,7 @@ impl Loader {
       let status = state.status;
       let mut outcome = if observation.failed {
         reload.completed = true;
-        state.restart_required = observation.restart_required;
+        state.restart_required |= observation.restart_required;
         state.recovery_required = state.recovery_required || observation.recovery_required;
         let mut outcome = PluginOutcome::new(&plugin_id, PluginAction::Failed, status);
         outcome.message = Some("reload failed; old configuration remains active".to_owned());
