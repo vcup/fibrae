@@ -11,6 +11,7 @@ members = [
   "crates/fibrae-distribution",
   "crates/fibrae-loader",
   "crates/fibrae-manager",
+  "crates/fibrae-watcher",
 ]
 
 [workspace.package]
@@ -37,11 +38,13 @@ fibrae-yaml = { path = "crates/fibrae-yaml" }
 fibrae-distribution = { path = "crates/fibrae-distribution" }
 fibrae-loader = { path = "crates/fibrae-loader" }
 fibrae-manager = { path = "crates/fibrae-manager" }
+fibrae-watcher = { path = "crates/fibrae-watcher" }
 
 base64 = "0.22"
 blake3 = "1"
 kdl = { version = "6", default-features = false, features = ["span"] }
 libloading = "0.8"
+notify = { version = "9.0.1", default-features = false }
 oneyaml = { version = "1.4", default-features = false }
 parking_lot = "0.12"
 ring = "0.17"

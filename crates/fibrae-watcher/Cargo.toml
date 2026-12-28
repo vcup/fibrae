@@ -1,0 +1,21 @@
+[package]
+name = "fibrae-watcher"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Optional OS file watcher and configuration session for fibrae"
+
+[lints]
+workspace = true
+
+[dependencies]
+fibrae-config = { workspace = true }
+notify = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
