@@ -1479,7 +1479,8 @@ fn effective_configurations_convert_to_generic_values_and_load_by_default() {
   };
   assert_eq!(items.len(), 2);
 
-  // Reconcile without an explicit input uses the provider's schema defaults.
+  // Reconcile without an explicit input loads the provider with the empty
+  // generic value; the provider applies its own defaults.
   let dir = tempfile::tempdir().expect("tempdir");
   let mut manifest = make_manifest(
     "demo",
@@ -1645,4 +1646,112 @@ fn release_failure_with_a_new_provider_serving_reports_recovery_on_the_operation
     1
   );
   let _ = dynamic_id;
+}
+
+#[test]
+fn unload_artifact_releases_providers_but_keeps_the_registration_for_reload() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = loader_with_host(Arc::clone(&host));
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.alpha");
+  let configs = configurations(vec![("demo.alpha", singleton_config("one"))]);
+  loader.reconcile(&configs);
+  let status = loader.unload_artifact(&ArtifactId::new("demo").expect("id"));
+  assert_eq!(status.code_handles, 0);
+  assert!(status.complete());
+  assert_eq!(status.outcomes.len(), 1);
+  assert_eq!(status.outcomes[0].action, PluginAction::Unloaded);
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 0);
+  // The candidate is still known, so the next reconcile loads it again.
+  assert_eq!(loader.candidates(&id).len(), 1);
+  let report = loader.reconcile(&configs);
+  assert_eq!(
+    report.outcome(&id).expect("outcome").status,
+    PluginStatus::Loaded
+  );
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+}
+
+#[test]
+fn unload_artifact_reports_incomplete_when_a_release_fails() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = loader_with_host(Arc::clone(&host));
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let sticky = value_mapping(vec![
+    ("label", GenericValue::String("one".to_owned())),
+    ("fail_release", GenericValue::Bool(true)),
+  ]);
+  loader.reconcile(&configurations(vec![("demo.alpha", sticky)]));
+  let status = loader.unload_artifact(&ArtifactId::new("demo").expect("id"));
+  assert_eq!(status.code_handles, 1);
+  assert!(!status.complete());
+  assert_eq!(status.outcomes[0].action, PluginAction::Failed);
+  assert!(status.outcomes[0].recovery_required);
+  let artifact = loader
+    .artifacts()
+    .into_iter()
+    .find(|view| view.id == ArtifactId::new("demo").expect("id"))
+    .expect("artifact");
+  assert_eq!(artifact.code_handles, 1);
+  assert!(artifact.loaded);
+}
+
+#[test]
+fn removing_a_dynamic_artifact_while_a_reload_is_pending_is_refused() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = loader_with_host(Arc::clone(&host));
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("one"),
+  )]));
+  let slow = value_mapping(vec![
+    ("label", GenericValue::String("two".to_owned())),
+    ("new_ready_after", GenericValue::Integer(3)),
+    ("old_ready_after", GenericValue::Integer(3)),
+  ]);
+  loader.reconcile(&configurations(vec![("demo.alpha", slow)]));
+  let status = loader.remove_dynamic_artifact(&ArtifactId::new("demo").expect("id"));
+  assert!(status.reloads_in_progress);
+  assert!(!status.complete());
+  assert!(!status.diagnostics.is_empty());
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+  // The registration is still present.
+  assert_eq!(loader.candidates(&plugin("demo.alpha")).len(), 1);
 }

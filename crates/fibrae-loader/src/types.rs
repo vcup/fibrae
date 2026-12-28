@@ -276,6 +276,8 @@ pub struct UnloadStatus {
   pub artifact: ArtifactId,
   /// Live code handles for the artifact across all versions.
   pub code_handles: usize,
+  /// Whether releasing code for the artifact failed and left it mapped.
+  pub release_failed: bool,
   /// Whether a reload for one of the artifact's plugins is still in progress.
   pub reloads_in_progress: bool,
   /// Per-plugin outcomes produced by the unload.
@@ -285,9 +287,10 @@ pub struct UnloadStatus {
 }
 
 impl UnloadStatus {
-  /// Whether the artifact can be removed: no code handles and no reloads.
+  /// Whether the artifact can be removed: no code handles remain, no release
+  /// failed, and no reload is in progress.
   pub fn complete(&self) -> bool {
-    self.code_handles == 0 && !self.reloads_in_progress
+    self.code_handles == 0 && !self.release_failed && !self.reloads_in_progress
   }
 }
 

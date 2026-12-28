@@ -114,7 +114,6 @@ pub struct Loader {
   builtins: Vec<BuiltinArtifact>,
   dynamics: BTreeMap<(ArtifactId, Version), DynamicArtifactRegistration>,
   plugins: BTreeMap<PluginId, PluginRuntime>,
-  artifact_errors: BTreeMap<ArtifactId, ArtifactError>,
   diagnostics: Vec<LoaderDiagnostic>,
   reported_diagnostics: usize,
   code: BTreeMap<(ArtifactId, Version), CodeState>,
@@ -141,7 +140,6 @@ impl Loader {
       builtins: config.builtins,
       dynamics: BTreeMap::new(),
       plugins: BTreeMap::new(),
-      artifact_errors: BTreeMap::new(),
       diagnostics: Vec::new(),
       reported_diagnostics: 0,
       code: BTreeMap::new(),
@@ -152,9 +150,37 @@ impl Loader {
     for plugin_id in &plugin_ids {
       loader.resolve_effective(plugin_id, false);
     }
-    let diagnostics = loader.rebuild_registry();
+    let mut diagnostics = loader.validate_builtins();
+    diagnostics.extend(loader.rebuild_registry());
     loader.diagnostics.extend(diagnostics);
     loader
+  }
+
+  /// Validate the built-in plugin declarations against the registry rules.
+  fn validate_builtins(&self) -> Vec<LoaderDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut trial = PluginRegistry::default();
+    for artifact in &self.builtins {
+      for plugin in &artifact.plugins {
+        let registration = PluginRegistration {
+          id: plugin.id.clone(),
+          node_kind: Some(plugin.node_kind),
+          schema: Some(plugin.schema.clone()),
+          dependencies: plugin.dependencies.clone(),
+          conflicts: plugin.conflicts.clone(),
+        };
+        if let Err(error) = trial.register(registration) {
+          diagnostics.push(LoaderDiagnostic {
+            code: codes::CONFLICT.to_owned(),
+            plugin_id: Some(plugin.id.clone()),
+            artifact: Some(artifact.id.clone()),
+            message: error.to_string(),
+            severity: Severity::Error,
+          });
+        }
+      }
+    }
+    diagnostics
   }
 
   /// Register a dynamic artifact from its verified manifest.
@@ -214,7 +240,6 @@ impl Loader {
       return conflicts;
     }
     let key = (artifact_id, registration.manifest.version.clone());
-    self.artifact_errors.remove(&key.0);
     self.dynamics.insert(key, registration);
     self.rebuild_candidates();
     let diagnostics = self.rebuild_registry();
@@ -227,6 +252,34 @@ impl Loader {
 
   /// Remove a dynamic artifact registration and release its providers.
   pub fn remove_dynamic_artifact(&mut self, id: &ArtifactId) -> UnloadStatus {
+    let reloading = self.reloads_in_progress_for(id);
+    if reloading {
+      let diagnostic = LoaderDiagnostic {
+        code: codes::PROVIDER_FAILED.to_owned(),
+        plugin_id: None,
+        artifact: Some(id.clone()),
+        message: "a reload is still in progress for this artifact".to_owned(),
+        severity: Severity::Error,
+      };
+      self.diagnostics.push(diagnostic.clone());
+      return UnloadStatus {
+        artifact: id.clone(),
+        code_handles: self.host.handles(id),
+        release_failed: self.host.release_failed(id),
+        reloads_in_progress: true,
+        outcomes: Vec::new(),
+        diagnostics: vec![diagnostic],
+      };
+    }
+    let keys: Vec<(ArtifactId, Version)> = self
+      .dynamics
+      .keys()
+      .filter(|(artifact, _)| artifact == id)
+      .cloned()
+      .collect();
+    for key in keys {
+      self.dynamics.remove(&key);
+    }
     let (outcomes, mut diagnostics) = self.release_artifact_providers(id);
     self.rebuild_candidates();
     let plugin_ids: Vec<PluginId> = self.plugins.keys().cloned().collect();
@@ -241,6 +294,7 @@ impl Loader {
     UnloadStatus {
       artifact: id.clone(),
       code_handles: self.host.handles(id),
+      release_failed: self.host.release_failed(id),
       reloads_in_progress: self.reloads_in_progress_for(id),
       outcomes,
       diagnostics,
@@ -251,32 +305,26 @@ impl Loader {
     &mut self,
     id: &ArtifactId,
   ) -> (Vec<PluginOutcome>, Vec<LoaderDiagnostic>) {
-    let keys: Vec<(ArtifactId, Version)> = self
-      .dynamics
-      .keys()
-      .filter(|(artifact, _)| artifact == id)
-      .cloned()
+    let plugin_ids: Vec<PluginId> = self
+      .plugins
+      .iter()
+      .filter(|(_, state)| {
+        state
+          .loaded
+          .as_ref()
+          .is_some_and(|loaded| loaded.provider_id.artifact == *id)
+          || state
+            .retained
+            .iter()
+            .any(|retained| retained.provider_id.artifact == *id)
+      })
+      .map(|(plugin_id, _)| plugin_id.clone())
       .collect();
     let mut outcomes = Vec::new();
     let diagnostics = Vec::new();
-    for key in keys {
-      if let Some(registration) = self.dynamics.remove(&key) {
-        for plugin in &registration.manifest.plugins {
-          if let Some(state) = self.plugins.get(&plugin.id)
-            && (state
-              .loaded
-              .as_ref()
-              .is_some_and(|loaded| loaded.provider_id.artifact == *id)
-              || state
-                .retained
-                .iter()
-                .any(|retained| retained.provider_id.artifact == *id))
-          {
-            let outcome = self.release_plugin(&plugin.id);
-            outcomes.push(self.release_outcome(&plugin.id, outcome, PluginAction::Unloaded));
-          }
-        }
-      }
+    for plugin_id in plugin_ids {
+      let outcome = self.release_plugin(&plugin_id);
+      outcomes.push(self.release_outcome(&plugin_id, outcome, PluginAction::Unloaded));
     }
     (outcomes, diagnostics)
   }
@@ -320,23 +368,23 @@ impl Loader {
       return UnloadStatus {
         artifact: id.clone(),
         code_handles: self.host.handles(id),
+        release_failed: self.host.release_failed(id),
         reloads_in_progress: true,
         outcomes: Vec::new(),
         diagnostics,
       };
     }
     let (outcomes, mut diagnostics) = self.release_artifact_providers(id);
-    for plugin_id in self.plugins.keys().cloned().collect::<Vec<_>>() {
-      self.resolve_effective(&plugin_id, true);
-    }
+    // The registration stays in place; only the loaded providers are
+    // released. Re-resolution happens on the next reconcile or removal.
     for diagnostic in self.rebuild_registry() {
       self.diagnostics.push(diagnostic.clone());
       diagnostics.push(diagnostic);
     }
-    self.prune_unused_plugins();
     UnloadStatus {
       artifact: id.clone(),
       code_handles: self.host.handles(id),
+      release_failed: self.host.release_failed(id),
       reloads_in_progress: self.reloads_in_progress_for(id),
       outcomes,
       diagnostics,
@@ -546,6 +594,10 @@ impl Loader {
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.provider_id.artifact == builtin.id)
+            || state
+              .retained
+              .iter()
+              .any(|retained| retained.provider_id.artifact == builtin.id)
         }),
         release_failed: false,
       });
@@ -571,6 +623,10 @@ impl Loader {
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.provider_id.artifact == id)
+            || state
+              .retained
+              .iter()
+              .any(|retained| retained.provider_id.artifact == id)
         }),
         release_failed: self.host.release_failed(&id),
       });
@@ -862,13 +918,6 @@ impl Loader {
     else {
       return Some(NotLoadedReason::Missing);
     };
-    if let Some(error) = self.artifact_errors.get(&candidate.id.artifact) {
-      return Some(match error {
-        ArtifactError::TrustDenied(_) => NotLoadedReason::TrustDenied,
-        ArtifactError::AbiMismatch(_) => NotLoadedReason::AbiMismatch,
-        _ => NotLoadedReason::LoadFailed,
-      });
-    }
     for dependency in &candidate.dependencies {
       let Some(dependency_state) = self.plugins.get(&dependency.id) else {
         return Some(NotLoadedReason::DependencyMissing);
@@ -1075,21 +1124,10 @@ impl Loader {
       Some(PluginConfigInput::Invalid) => {
         return self.handle_invalid_config(plugin_id);
       }
-      None => match self.plugins[plugin_id]
-        .effective
-        .as_ref()
-        .and_then(|effective| {
-          self.plugins[plugin_id]
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == effective)
-        })
-        .or_else(|| self.plugins[plugin_id].candidates.first())
-      {
-        // A provider with no configuration input receives its schema defaults.
-        Some(candidate) => crate::convert::generic_from_config(&candidate.schema.default_value()),
-        None => GenericValue::Null,
-      },
+      // A provider with no configuration input receives the empty generic
+      // value; its own schema defaults, when it wants them, are the provider's
+      // concern, and a dictionary or array has no single default mapping.
+      None => GenericValue::Null,
     };
     let loaded_same = self.plugins[plugin_id]
       .loaded
@@ -1378,9 +1416,6 @@ impl Loader {
             ArtifactError::AbiMismatch(_) => NotLoadedReason::AbiMismatch,
             _ => NotLoadedReason::LoadFailed,
           };
-          self
-            .artifact_errors
-            .insert(candidate.id.artifact.clone(), error.clone());
           return Err((reason, ProviderError::new(error.to_string())));
         }
         code_key = Some(key);
@@ -1401,17 +1436,30 @@ impl Loader {
         let observation = instance.observe();
         if observation.restart_required {
           // The provider reports that this process cannot replace the code.
-          let release = instance.release();
-          if release.is_ok() {
-            drop(instance);
-            if let Some(key) = &code_key {
-              self.release_code_holder(key);
+          match instance.release() {
+            Ok(()) => {
+              drop(instance);
+              if let Some(key) = &code_key {
+                self.release_unused_code(key);
+              }
+              return Err((
+                NotLoadedReason::RestartRequired,
+                ProviderError::restart_required("provider requires a process restart"),
+              ));
+            }
+            Err(error) => {
+              // The new provider could not be released; its code stays
+              // mapped and the loader reports recovery required.
+              drop(instance);
+              return Err((
+                NotLoadedReason::RecoveryRequired,
+                ProviderError::recovery_required(format!(
+                  "provider reported restart required and its release failed: {}",
+                  error.message
+                )),
+              ));
             }
           }
-          return Err((
-            NotLoadedReason::RestartRequired,
-            ProviderError::restart_required("provider requires a process restart"),
-          ));
         }
         if let Some(key) = &code_key
           && let Some(state) = self.code.get_mut(key)
@@ -1576,6 +1624,12 @@ impl Loader {
       }
     }
     state.recovery_required = recovery || !state.retained.is_empty();
+    // A release ends any reload handoff that was in progress; a completed
+    // handoff is no longer observable through this state.
+    state.reload = None;
+    if state.loaded.is_none() && state.retained.is_empty() {
+      state.restart_required = false;
+    }
     self.plugins.insert(plugin_id.clone(), state);
     ReleaseOutcome {
       recovery_required: recovery,
@@ -1593,14 +1647,14 @@ impl Loader {
       .plugins
       .get_mut(plugin_id)
       .expect("plugin state exists after release");
-    let status = if release.recovery_required {
-      state.status = PluginStatus::NotLoaded {
-        reason: NotLoadedReason::RecoveryRequired,
-      };
-      state.status
-    } else {
-      state.status
+    let status = PluginStatus::NotLoaded {
+      reason: if release.recovery_required {
+        NotLoadedReason::RecoveryRequired
+      } else {
+        NotLoadedReason::Missing
+      },
     };
+    state.status = status;
     let mut outcome = PluginOutcome::new(
       plugin_id,
       if release.recovery_required {
