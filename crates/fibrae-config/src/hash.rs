@@ -10,6 +10,9 @@ pub const SECRET_DOMAIN: &str = "fibrae.secret.v1";
 /// Domain separator for canonical semantic hash input.
 pub const SEMANTIC_DOMAIN: &str = "fibrae.semantic.v1";
 
+/// Domain separator for source-set hash input.
+pub const SOURCE_SET_DOMAIN: &str = "fibrae.source-set.v1";
+
 /// A 32-byte blake3 digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hash([u8; 32]);

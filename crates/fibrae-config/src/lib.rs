@@ -10,17 +10,37 @@
 //! [`PluginRegistry`], [`PluginSchema`], [`SecretView`], and [`struct@Hash`]. It takes
 //! plugin descriptors and schemas as input, so schema validation and registry
 //! classification work without loading artifacts or depending on a loader.
+//!
+//! [`compose`] turns a flat, format-neutral node list plus a [`SourceSet`] and a
+//! [`PluginRegistry`] into a [`Composition`]: declaration chains, diagnostics,
+//! effective configuration with schema defaults, the source-set and semantic
+//! hashes, and semantic diff. [`ConfigurationFormat`] and
+//! [`ConfigurationCandidate`] are the seam format adapters implement for
+//! structured and raw edits.
 
 use std::fmt;
 
+mod composition;
+mod diff;
+mod edits;
 mod hash;
 mod plugin;
 mod registry;
 mod schema;
 mod secret;
 
+pub use composition::{
+  Composition, Declaration, DeclarationChain, EffectiveConfiguration, IncludeSite, InstanceValue,
+  ParsedNode, ParsedProperty, SourceFile, SourceSet, compose, compose_with_diagnostics,
+};
+pub use diff::{ChangeKind, SemanticChange, SemanticDiff};
+pub use edits::{
+  ConfigurationCandidate, ConfigurationFormat, EditChange, EditTarget, FieldAssignment, RawEdit,
+  ResolvedEditTarget, SecretEdit, StructuredEdit,
+};
 pub use hash::{
-  Hash, HashError, SECRET_DOMAIN, SEMANTIC_DOMAIN, SemanticHasher, hash_secret, hash_value,
+  Hash, HashError, SECRET_DOMAIN, SEMANTIC_DOMAIN, SOURCE_SET_DOMAIN, SemanticHasher, hash_secret,
+  hash_value,
 };
 pub use plugin::{
   NodeKind, PluginDependency, PluginId, PluginIdError, PluginRegistration, UpdateMode,
@@ -108,6 +128,12 @@ impl ConfigPath {
   /// Append an index segment.
   pub fn then_index(mut self, index: usize) -> Self {
     self.segments.push(PathSegment::Index(index));
+    self
+  }
+
+  /// Append every segment of another path.
+  pub fn then_path(mut self, other: &Self) -> Self {
+    self.segments.extend(other.segments.iter().cloned());
     self
   }
 
