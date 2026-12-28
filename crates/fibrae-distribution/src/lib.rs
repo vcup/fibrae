@@ -17,13 +17,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fibrae_abi::{AbiDescriptor, ArtifactId};
-use fibrae_config::Schema;
+use fibrae_config::{NodeKind, PluginDependency, PluginId, PluginSchema, UpdateMode};
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 /// Current manifest schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The manifest file name.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -32,6 +32,11 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub const SIGNATURE_FILE: &str = "manifest.sig";
 
 /// A package manifest as stored. Unknown fields are rejected.
+///
+/// One artifact may contain several plugins. Each plugin carries its own
+/// schema, provider entry, dependencies, conflicts, and configuration update
+/// mode; the artifact-level fields describe the payload and its package
+/// dependencies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -43,11 +48,6 @@ pub struct Manifest {
   pub version: Version,
   /// ABI descriptor the payload expects.
   pub abi: AbiDescriptor,
-  /// Entry names exposed by the payload.
-  pub entries: Vec<String>,
-  /// Capability labels declared by the payload.
-  #[serde(default)]
-  pub capabilities: Vec<String>,
   /// Required dependencies.
   #[serde(default)]
   pub dependencies: Vec<Dependency>,
@@ -62,13 +62,31 @@ pub struct Manifest {
   /// Optional display metadata.
   #[serde(default)]
   pub metadata: Metadata,
-  /// Optional generic configuration schema.
-  ///
-  /// The schema round-trips through `serde`. `fibrae_config::Schema` does not
-  /// deny unknown fields, so unknown keys inside `config` are ignored while the
-  /// manifest object itself remains strict.
+  /// Plugins provided by the payload, in declaration order.
+  pub plugins: Vec<PluginManifest>,
+}
+
+/// One plugin provided by an artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginManifest {
+  /// Plugin ID: a dot-separated namespace path.
+  pub id: PluginId,
+  /// How plugin nodes declare instances in configuration.
+  pub node_kind: NodeKind,
+  /// Provider entry symbol name in the payload. Opaque to fibrae.
+  pub provider_entry: String,
+  /// Configuration schema owned by the plugin author.
+  pub schema: PluginSchema,
+  /// Required plugin dependencies, by plugin ID.
   #[serde(default)]
-  pub config: Option<Schema>,
+  pub dependencies: Vec<PluginDependency>,
+  /// Conflicting plugin IDs.
+  #[serde(default)]
+  pub conflicts: Vec<PluginId>,
+  /// How configuration changes are applied; defaults to [`UpdateMode::Reload`].
+  #[serde(default)]
+  pub update_mode: UpdateMode,
 }
 
 /// One package dependency.
@@ -344,6 +362,13 @@ pub fn key_id(public_key: &[u8]) -> String {
 }
 
 /// Parse and structurally validate a manifest.
+///
+/// Version 2 manifests must list at least one plugin. Each plugin ID must be
+/// unique within the manifest, each provider entry must be a non-empty symbol
+/// name, each plugin schema must be structurally valid, and each plugin
+/// dependency must carry a valid plugin ID and semver requirement. Artifact
+/// IDs, payload fields, artifact dependencies, and artifact conflicts keep
+/// their existing checks.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, DistributionError> {
   let manifest: Manifest = serde_json::from_slice(bytes)
     .map_err(|error| DistributionError::InvalidManifest(error.to_string()))?;
@@ -355,9 +380,9 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, DistributionError> {
   }
   ArtifactId::new(manifest.id.clone())
     .map_err(|error| DistributionError::InvalidManifest(error.to_string()))?;
-  if manifest.entries.is_empty() {
+  if manifest.plugins.is_empty() {
     return Err(DistributionError::InvalidManifest(
-      "package declares no entries".into(),
+      "package declares no plugins".into(),
     ));
   }
   if !is_safe_component(&manifest.payload.file) {
@@ -386,6 +411,35 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, DistributionError> {
   for conflict in &manifest.conflicts {
     ArtifactId::new(conflict.clone())
       .map_err(|error| DistributionError::InvalidManifest(error.to_string()))?;
+  }
+  let mut plugin_ids = BTreeSet::new();
+  for plugin in &manifest.plugins {
+    if !plugin_ids.insert(plugin.id.clone()) {
+      return Err(DistributionError::InvalidManifest(format!(
+        "duplicate plugin ID `{}`",
+        plugin.id
+      )));
+    }
+    if plugin.provider_entry.trim().is_empty() {
+      return Err(DistributionError::InvalidManifest(format!(
+        "plugin `{}` declares an empty provider entry",
+        plugin.id
+      )));
+    }
+    plugin.schema.validate_structure().map_err(|error| {
+      DistributionError::InvalidManifest(format!(
+        "plugin `{}` has an invalid schema: {error}",
+        plugin.id
+      ))
+    })?;
+    for dependency in &plugin.dependencies {
+      VersionReq::parse(&dependency.requirement).map_err(|error| {
+        DistributionError::InvalidManifest(format!(
+          "plugin `{}` dependency `{}` has an invalid requirement: {error}",
+          plugin.id, dependency.id
+        ))
+      })?;
+    }
   }
   Ok(manifest)
 }
@@ -688,7 +742,7 @@ impl From<&VerificationReport> for VerificationReportRecord {
 }
 
 /// The immutable installed-package store. It owns installed files and
-/// verification records, not activation state or runtime leases.
+/// verification records, not activation state or runtime handles.
 #[derive(Debug)]
 pub struct PackageStore {
   root: PathBuf,

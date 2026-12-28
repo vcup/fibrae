@@ -10,13 +10,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
 use fibrae_abi::AbiDescriptor;
-use fibrae_config::{AdditionalFields, Field, Schema};
+use fibrae_config::{
+  AdditionalFields, FieldPlacement, FieldSchema, Mapping, NodeKind, PluginDependency, PluginId,
+  PluginSchema, UpdateMode, Value, ValueSchema,
+};
 use fibrae_distribution::resolve_preferring;
 use fibrae_distribution::{
   Dependency, DistributionError, LocalPackage, Manifest, Metadata, PackageSource, PackageStore,
-  Payload, PolicyDecision, SignatureStatus, Sources, TrustPolicy, abi_compatible, digest_bytes,
-  generate_signing_key, parse_manifest, read_local_package, resolve, sign_manifest,
-  trusted_key_from_pkcs8, verify_local_package,
+  Payload, PluginManifest, PolicyDecision, SCHEMA_VERSION, SignatureStatus, Sources, TrustPolicy,
+  abi_compatible, digest_bytes, generate_signing_key, parse_manifest, read_local_package, resolve,
+  sign_manifest, trusted_key_from_pkcs8, verify_local_package,
 };
 
 fn abi() -> AbiDescriptor {
@@ -28,14 +31,53 @@ fn abi() -> AbiDescriptor {
   }
 }
 
+fn string_field(name: &str, default: &str) -> FieldSchema {
+  FieldSchema::new(
+    name,
+    ValueSchema::String {
+      min_len: None,
+      max_len: None,
+    },
+  )
+  .with_default(Value::String(default.into()))
+}
+
+fn plugin_schema() -> PluginSchema {
+  PluginSchema::new(
+    vec![
+      string_field("label", "default"),
+      FieldSchema::new(
+        "token",
+        ValueSchema::String {
+          min_len: Some(8),
+          max_len: Some(64),
+        },
+      )
+      .with_default(Value::String("00000000".into()))
+      .secret(),
+    ],
+    AdditionalFields::Deny,
+  )
+}
+
+fn plugin(id: &str, node_kind: NodeKind, provider_entry: &str) -> PluginManifest {
+  PluginManifest {
+    id: PluginId::parse(id).expect("valid plugin ID"),
+    node_kind,
+    provider_entry: provider_entry.into(),
+    schema: plugin_schema(),
+    dependencies: Vec::new(),
+    conflicts: Vec::new(),
+    update_mode: UpdateMode::Reload,
+  }
+}
+
 fn manifest(id: &str, version: &str) -> Manifest {
   Manifest {
-    schema_version: 1,
+    schema_version: SCHEMA_VERSION,
     id: id.into(),
     version: version.parse().expect("version"),
     abi: abi(),
-    entries: vec!["entry".into()],
-    capabilities: vec!["cap".into()],
     dependencies: Vec::new(),
     conflicts: Vec::new(),
     payload: Payload {
@@ -44,19 +86,23 @@ fn manifest(id: &str, version: &str) -> Manifest {
       size: 0,
     },
     metadata: Metadata::default(),
-    config: Some(Schema::Mapping {
-      fields: vec![
-        Field::new(
-          "token",
-          Schema::String {
-            min_len: None,
-            max_len: None,
-          },
-        )
-        .secret(),
-      ],
-      additional: AdditionalFields::Deny,
-    }),
+    plugins: vec![
+      plugin(
+        &format!("{id}.alpha"),
+        NodeKind::Singleton,
+        "fibrae_provider_v1_alpha",
+      ),
+      plugin(
+        &format!("{id}.beta"),
+        NodeKind::Dictionary,
+        "fibrae_provider_v1_beta",
+      ),
+      plugin(
+        &format!("{id}.gamma"),
+        NodeKind::Array,
+        "fibrae_provider_v1_gamma",
+      ),
+    ],
   }
 }
 
@@ -101,14 +147,72 @@ fn manifests_are_strict_and_validated() {
   let mut manifest = manifest("demo", "1.0.0");
   manifest.payload.digest = "0".repeat(64);
   let bytes = serde_json::to_vec(&manifest).expect("json");
-  assert!(parse_manifest(&bytes).is_ok());
+  let parsed = parse_manifest(&bytes).expect("valid manifest");
+  assert_eq!(parsed, manifest);
+  assert_eq!(SCHEMA_VERSION, 2);
+  assert_eq!(parsed.schema_version, 2);
   let mut with_unknown: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
   with_unknown["unexpected"] = serde_json::json!(true);
   assert!(parse_manifest(&serde_json::to_vec(&with_unknown).expect("json")).is_err());
   assert!(parse_manifest(b"not json").is_err());
-  manifest.schema_version = 2;
-  assert!(parse_manifest(&serde_json::to_vec(&manifest).expect("json")).is_err());
+
+  // Schema version 1 and every other version are rejected.
   manifest.schema_version = 1;
+  let error = parse_manifest(&serde_json::to_vec(&manifest).expect("json")).expect_err("v1");
+  assert!(matches!(error, DistributionError::InvalidManifest(_)));
+  assert_eq!(error.code(), "invalid_manifest");
+  assert!(
+    error
+      .to_string()
+      .contains("unsupported manifest schema version 1")
+  );
+  manifest.schema_version = 3;
+  assert!(parse_manifest(&serde_json::to_vec(&manifest).expect("json")).is_err());
+  manifest.schema_version = SCHEMA_VERSION;
+
+  // The removed version 1 fields are rejected as unknown keys in version 2.
+  for (key, value) in [
+    ("entries", serde_json::json!(["entry"])),
+    ("capabilities", serde_json::json!(["cap"])),
+    ("config", serde_json::json!({"type": "mapping"})),
+  ] {
+    let mut old_shape: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    old_shape[key] = value;
+    assert!(
+      parse_manifest(&serde_json::to_vec(&old_shape).expect("json")).is_err(),
+      "removed field `{key}` must be rejected"
+    );
+  }
+
+  // A version 2 manifest must list its plugins.
+  let mut without_plugins: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  without_plugins
+    .as_object_mut()
+    .expect("object")
+    .remove("plugins");
+  assert!(parse_manifest(&serde_json::to_vec(&without_plugins).expect("json")).is_err());
+
+  // A real version 1 manifest shape is rejected as an invalid manifest.
+  let old_manifest = serde_json::json!({
+    "schema_version": 1,
+    "id": "demo",
+    "version": "1.0.0",
+    "abi": {
+      "version": 1,
+      "interface": "fibrae.test",
+      "target": std::env::consts::ARCH,
+      "pointer_width": usize::BITS,
+    },
+    "entries": ["entry"],
+    "capabilities": ["cap"],
+    "payload": {"file": "payload.so", "digest": "0".repeat(64), "size": 0},
+    "config": {"type": "mapping", "fields": [], "additional": "allow"},
+  });
+  let error = parse_manifest(&serde_json::to_vec(&old_manifest).expect("json"))
+    .expect_err("version 1 manifest");
+  assert!(matches!(error, DistributionError::InvalidManifest(_)));
+  assert_eq!(error.code(), "invalid_manifest");
+
   manifest.id = "../escape".into();
   assert!(parse_manifest(&serde_json::to_vec(&manifest).expect("json")).is_err());
   manifest.id = "demo".into();
@@ -117,6 +221,230 @@ fn manifests_are_strict_and_validated() {
   manifest.payload.file = "payload.so".into();
   manifest.payload.digest = "ABC".into();
   assert!(parse_manifest(&serde_json::to_vec(&manifest).expect("json")).is_err());
+}
+
+#[test]
+fn multi_plugin_manifests_carry_plugins_schemas_and_update_modes() {
+  let mut manifest = manifest("audio-suite", "1.0.0");
+  manifest.payload.digest = "0".repeat(64);
+  manifest.plugins[0].dependencies = vec![PluginDependency {
+    id: PluginId::parse("audio.core").expect("valid"),
+    requirement: "^1.0".into(),
+  }];
+  manifest.plugins[0].conflicts = vec![PluginId::parse("audio.legacy").expect("valid")];
+  manifest.plugins[0].update_mode = UpdateMode::InPlace;
+
+  let bytes = serde_json::to_vec(&manifest).expect("json");
+  let parsed = parse_manifest(&bytes).expect("valid multi-plugin manifest");
+  assert_eq!(parsed.plugins.len(), 3);
+  assert_eq!(
+    parsed.plugins[0].id,
+    PluginId::parse("audio-suite.alpha").expect("valid")
+  );
+  assert_eq!(parsed.plugins[0].node_kind, NodeKind::Singleton);
+  assert_eq!(parsed.plugins[0].provider_entry, "fibrae_provider_v1_alpha");
+  assert_eq!(parsed.plugins[0].update_mode, UpdateMode::InPlace);
+  assert_eq!(parsed.plugins[1].node_kind, NodeKind::Dictionary);
+  assert_eq!(parsed.plugins[1].update_mode, UpdateMode::Reload);
+  assert_eq!(parsed.plugins[2].node_kind, NodeKind::Array);
+  assert_eq!(
+    parsed.plugins[0].dependencies,
+    vec![PluginDependency {
+      id: PluginId::parse("audio.core").expect("valid"),
+      requirement: "^1.0".into(),
+    }]
+  );
+  assert_eq!(
+    parsed.plugins[0].conflicts,
+    vec![PluginId::parse("audio.legacy").expect("valid")]
+  );
+
+  // Each plugin carries its own schema.
+  let schema = &parsed.plugins[0].schema;
+  assert_eq!(schema.additional, AdditionalFields::Deny);
+  let label = schema.field("label").expect("label field");
+  assert_eq!(label.default, Value::String("default".into()));
+  let token = schema.field("token").expect("token field");
+  assert!(token.secret);
+  assert_eq!(token.default, Value::String("00000000".into()));
+  assert_eq!(token.placement, FieldPlacement::Either);
+}
+
+#[test]
+fn plugin_update_mode_and_optional_fields_default_when_omitted() {
+  let manifest = manifest("demo", "1.0.0");
+  let mut value: serde_json::Value = serde_json::to_value(&manifest).expect("json");
+  let plugin = value["plugins"][0].as_object_mut().expect("plugin object");
+  plugin.remove("update_mode");
+  plugin.remove("dependencies");
+  plugin.remove("conflicts");
+  let parsed: Manifest = serde_json::from_value(value).expect("defaults apply");
+  assert_eq!(parsed.plugins[0].update_mode, UpdateMode::Reload);
+  assert!(parsed.plugins[0].dependencies.is_empty());
+  assert!(parsed.plugins[0].conflicts.is_empty());
+  let encoded = serde_json::to_value(&parsed).expect("json");
+  assert_eq!(encoded["plugins"][0]["update_mode"], "reload");
+  assert_eq!(encoded["plugins"][0]["node_kind"], "singleton");
+
+  let mut in_place = manifest;
+  in_place.plugins[0].update_mode = UpdateMode::InPlace;
+  let encoded = serde_json::to_value(&in_place).expect("json");
+  assert_eq!(encoded["plugins"][0]["update_mode"], "in_place");
+}
+
+#[test]
+fn plugin_manifest_validation_rejects_bad_entries() {
+  fn base() -> Manifest {
+    let mut manifest = manifest("demo", "1.0.0");
+    manifest.payload.digest = "0".repeat(64);
+    manifest
+  }
+  fn parse(manifest: &Manifest) -> Result<Manifest, DistributionError> {
+    parse_manifest(&serde_json::to_vec(manifest).expect("json"))
+  }
+
+  let mut empty_entry = base();
+  empty_entry.plugins[0].provider_entry.clear();
+  let error = parse(&empty_entry).expect_err("empty provider entry");
+  assert!(matches!(error, DistributionError::InvalidManifest(_)));
+  assert!(error.to_string().contains("provider entry"));
+  let mut blank_entry = base();
+  blank_entry.plugins[0].provider_entry = "  ".into();
+  assert!(parse(&blank_entry).is_err());
+
+  let mut duplicate = base();
+  duplicate.plugins[1].id = duplicate.plugins[0].id.clone();
+  let error = parse(&duplicate).expect_err("duplicate plugin ID");
+  assert!(matches!(error, DistributionError::InvalidManifest(_)));
+  assert!(error.to_string().contains("duplicate plugin ID"));
+
+  let mut bad_requirement = base();
+  bad_requirement.plugins[0].dependencies = vec![PluginDependency {
+    id: PluginId::parse("audio.core").expect("valid"),
+    requirement: "not-a-version".into(),
+  }];
+  let error = parse(&bad_requirement).expect_err("bad requirement");
+  assert!(matches!(error, DistributionError::InvalidManifest(_)));
+  assert!(error.to_string().contains("requirement"));
+
+  // Schema structure is validated, including duplicate field names and
+  // defaults that do not match their field schema.
+  let mut duplicate_field = base();
+  duplicate_field.plugins[0].schema = PluginSchema::new(
+    vec![string_field("label", "a"), string_field("label", "b")],
+    AdditionalFields::Deny,
+  );
+  let error = parse(&duplicate_field).expect_err("duplicate schema field");
+  assert!(matches!(error, DistributionError::InvalidManifest(_)));
+  assert!(error.to_string().contains("schema"));
+  let mut bad_default = base();
+  bad_default.plugins[0].schema = PluginSchema::new(
+    vec![
+      FieldSchema::new(
+        "label",
+        ValueSchema::String {
+          min_len: None,
+          max_len: None,
+        },
+      )
+      .with_default(Value::Integer(1)),
+    ],
+    AdditionalFields::Deny,
+  );
+  assert!(parse(&bad_default).is_err());
+  let mut bad_placement = base();
+  bad_placement.plugins[0].schema = PluginSchema::new(
+    vec![
+      FieldSchema::new(
+        "labels",
+        ValueSchema::Sequence {
+          items: Box::new(ValueSchema::String {
+            min_len: None,
+            max_len: None,
+          }),
+          min_len: None,
+          max_len: None,
+        },
+      )
+      .with_default(Value::Sequence(Vec::new()))
+      .either_form(),
+    ],
+    AdditionalFields::Deny,
+  );
+  assert!(parse(&bad_placement).is_err());
+
+  // Invalid plugin IDs, node kinds, dependency IDs, and conflict IDs are
+  // rejected while decoding the manifest.
+  let bytes = serde_json::to_vec(&base()).expect("json");
+  let mut bad_id: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  bad_id["plugins"][0]["id"] = serde_json::json!("Audio.Filter");
+  assert!(parse_manifest(&serde_json::to_vec(&bad_id).expect("json")).is_err());
+  let mut reserved: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  reserved["plugins"][0]["id"] = serde_json::json!("version");
+  assert!(parse_manifest(&serde_json::to_vec(&reserved).expect("json")).is_err());
+  let mut bad_kind: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  bad_kind["plugins"][0]["node_kind"] = serde_json::json!("list");
+  assert!(parse_manifest(&serde_json::to_vec(&bad_kind).expect("json")).is_err());
+  let mut bad_conflict: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  bad_conflict["plugins"][0]["conflicts"] = serde_json::json!(["Bad Id"]);
+  assert!(parse_manifest(&serde_json::to_vec(&bad_conflict).expect("json")).is_err());
+  let mut bad_dependency: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  bad_dependency["plugins"][0]["dependencies"] =
+    serde_json::json!([{"id": "Bad Id", "requirement": "^1"}]);
+  assert!(parse_manifest(&serde_json::to_vec(&bad_dependency).expect("json")).is_err());
+  let mut unknown_plugin_field: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  unknown_plugin_field["plugins"][0]["unknown"] = serde_json::json!(true);
+  assert!(parse_manifest(&serde_json::to_vec(&unknown_plugin_field).expect("json")).is_err());
+}
+
+#[test]
+fn signed_multi_plugin_manifests_verify_and_install() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let mut manifest = manifest("audio-suite", "1.0.0");
+  manifest.plugins[0].update_mode = UpdateMode::InPlace;
+  manifest.plugins[1].dependencies = vec![PluginDependency {
+    id: PluginId::parse("audio-suite.alpha").expect("valid"),
+    requirement: "^1".into(),
+  }];
+  write_package(
+    &directory.path().join("pkg"),
+    &mut manifest,
+    b"native-bytes",
+    Some(&key),
+  );
+  let package = read_local_package(&directory.path().join("pkg")).expect("read");
+  let report = verify_local_package(&package, &trusted(&key)).expect("verify");
+  assert!(report.allowed());
+  assert_eq!(package.manifest.plugins.len(), 3);
+  assert_eq!(package.manifest.plugins[2].node_kind, NodeKind::Array);
+
+  let store = PackageStore::open(directory.path().join("store")).expect("store");
+  let installed = store
+    .install(
+      &package,
+      &report,
+      PackageSource::Directory {
+        path: directory.path().join("pkg"),
+      },
+    )
+    .expect("install");
+  assert_eq!(installed.manifest.plugins, manifest.plugins);
+  let listed = store.installed().expect("installed");
+  assert_eq!(listed.len(), 1);
+  assert_eq!(listed[0].manifest.plugins, manifest.plugins);
+  assert_eq!(
+    fs::read(
+      store
+        .root()
+        .join("packages")
+        .join("audio-suite")
+        .join("1.0.0")
+        .join("manifest.json")
+    )
+    .expect("stored manifest"),
+    package.manifest_bytes
+  );
 }
 
 #[test]
@@ -462,7 +790,7 @@ fn preferred_order_is_significant_and_duplicates_still_report_ambiguity() {
   let mut first = manifest("base", "1.0.0");
   first.dependencies = Vec::new();
   let mut second = first.clone();
-  second.capabilities = vec!["other".into()];
+  second.plugins[0].provider_entry = "fibrae_provider_v1_other".into();
   // Identical manifests collapse; differing manifests for the same version
   // remain ambiguous even when one of them is preferred.
   let roots = [Dependency {
@@ -991,44 +1319,89 @@ fn local_unsigned_still_rejects_invalid_signatures_with_reasons() {
 }
 
 #[test]
-fn manifest_config_schema_round_trips() {
+fn plugin_schemas_round_trip_through_the_manifest() {
   let mut package = manifest("demo", "1.0.0");
-  package.config = Some(Schema::Mapping {
-    fields: vec![
-      Field::new(
+  package.plugins[0].schema = PluginSchema::new(
+    vec![
+      FieldSchema::new(
         "token",
-        Schema::String {
+        ValueSchema::String {
           min_len: Some(8),
           max_len: Some(64),
         },
       )
+      .with_default(Value::String("00000000".into()))
       .secret()
-      .required(),
+      .child_only(),
+      FieldSchema::new(
+        "limits",
+        ValueSchema::Mapping {
+          fields: vec![
+            FieldSchema::new(
+              "burst",
+              ValueSchema::Integer {
+                min: Some(1),
+                max: Some(16),
+              },
+            )
+            .with_default(Value::Integer(2)),
+          ],
+          additional: AdditionalFields::Deny,
+        },
+      )
+      .with_default(Value::Mapping(Mapping::from_pairs([(
+        "burst",
+        Value::Integer(4),
+      )]))),
     ],
-    additional: AdditionalFields::Deny,
-  });
+    AdditionalFields::Deny,
+  );
   let bytes = serde_json::to_vec(&package).expect("json");
   let decoded: Manifest = serde_json::from_slice(&bytes).expect("decode");
   assert_eq!(decoded, package);
-  let schema = decoded.config.expect("config schema");
-  let Schema::Mapping { fields, additional } = schema else {
-    panic!("expected mapping schema");
-  };
-  assert_eq!(additional, AdditionalFields::Deny);
-  assert_eq!(fields.len(), 1);
-  assert_eq!(fields[0].name, "token");
-  assert!(fields[0].secret);
-  assert!(fields[0].required);
+  let schema = &decoded.plugins[0].schema;
+  assert_eq!(schema.additional, AdditionalFields::Deny);
+  assert_eq!(schema.fields.len(), 2);
+  assert_eq!(schema.fields[0].name, "token");
+  assert!(schema.fields[0].secret);
+  assert_eq!(schema.fields[0].placement, FieldPlacement::Child);
+  assert_eq!(schema.fields[1].placement, FieldPlacement::Child);
+  assert_eq!(
+    schema.fields[1].default,
+    Value::Mapping(Mapping::from_pairs([("burst", Value::Integer(4),)]))
+  );
 
-  // `fibrae_config::Schema` does not deny unknown fields: unknown keys inside
-  // `config` are ignored while the manifest object itself stays strict.
-  let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-  value["config"]["unknown_schema_key"] = serde_json::json!(true);
-  let lenient: Manifest = serde_json::from_value(value).expect("unknown schema keys ignored");
-  assert_eq!(lenient.config, package.config);
+  // Schema values are generic configuration values: a manifest can carry a
+  // sequence default and an opaque additional-field policy.
+  let mut nested = package.clone();
+  nested.plugins[1].schema = PluginSchema::new(
+    vec![
+      FieldSchema::new(
+        "items",
+        ValueSchema::Sequence {
+          items: Box::new(ValueSchema::Integer {
+            min: None,
+            max: None,
+          }),
+          min_len: None,
+          max_len: None,
+        },
+      )
+      .with_default(Value::Sequence(vec![Value::Integer(1), Value::Integer(2)])),
+    ],
+    AdditionalFields::Schema(Box::new(ValueSchema::Opaque)),
+  );
+  let decoded: Manifest =
+    serde_json::from_slice(&serde_json::to_vec(&nested).expect("json")).expect("decode nested");
+  assert_eq!(decoded, nested);
+
+  // Unknown manifest and plugin manifest keys stay strict.
   let mut strict: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
   strict["unknown_manifest_key"] = serde_json::json!(true);
   assert!(serde_json::from_value::<Manifest>(strict).is_err());
+  let mut unknown_plugin: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+  unknown_plugin["plugins"][0]["unknown_plugin_key"] = serde_json::json!(true);
+  assert!(serde_json::from_value::<Manifest>(unknown_plugin).is_err());
 }
 
 #[test]
