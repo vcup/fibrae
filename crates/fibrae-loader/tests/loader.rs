@@ -1451,6 +1451,150 @@ fn a_pending_reload_can_be_interrupted_by_disabling_the_plugin() {
 }
 
 #[test]
+fn adding_and_removing_array_instances_follows_the_provider_reload_boundary() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.gamma",
+      NodeKind::Array,
+      "fibrae_provider_v1_gamma",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let mut loader = loader_with_host(host());
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let id = plugin("demo.gamma");
+  let two = GenericValue::Sequence(vec![singleton_config("first"), singleton_config("second")]);
+  let report = loader.reconcile(&configurations(vec![("demo.gamma", two.clone())]));
+  assert_eq!(
+    report.outcome(&id).expect("outcome").status,
+    PluginStatus::Loaded
+  );
+  // Remove one instance through a reload; the provider owns the handoff.
+  let one = GenericValue::Sequence(vec![singleton_config("first")]);
+  let report = loader.reconcile(&configurations(vec![("demo.gamma", one.clone())]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.action, PluginAction::Reloaded);
+  // With the fixture's default one-step handoff, reconcile's own observation
+  // completes the reload immediately.
+  let reload = outcome.reload.as_ref().expect("reload");
+  assert!(reload.completed);
+  assert_eq!(reload.state, "loaded:first");
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  assert!(!loader.in_progress());
+  // Add an instance back through another reload.
+  let report = loader.reconcile(&configurations(vec![("demo.gamma", two)]));
+  let outcome = report.outcome(&id).expect("outcome");
+  let reload = outcome.reload.as_ref().expect("reload");
+  assert!(reload.completed);
+  assert_eq!(reload.state, "loaded:first,second");
+  let view = loader.plugin_views().into_iter().next().expect("view");
+  assert_eq!(view.status, PluginStatus::Loaded);
+}
+
+#[test]
+fn switching_from_a_builtin_to_a_dynamic_provider_loads_dynamic_and_releases_builtin() {
+  let (builtin, builtin_loaded, builtin_events) =
+    builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut manifest = make_manifest(
+    "demo",
+    "1.0.0",
+    vec![plugin_manifest(
+      "demo.alpha",
+      NodeKind::Singleton,
+      "fibrae_provider_v1_alpha",
+      UpdateMode::Reload,
+    )],
+  );
+  let package = write_package(dir.path(), &mut manifest);
+  let host = host();
+  let mut loader = Loader::new(LoaderConfig {
+    host: Arc::clone(&host),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("builtin-demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let id = plugin("demo.alpha");
+  let builtin_id = ProviderId::builtin(ArtifactId::new("builtin-demo").expect("id"), id.clone());
+  loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("one"),
+  )]));
+  assert_eq!(loader.effective_provider(&id), Some(builtin_id));
+  assert_eq!(builtin_loaded.load(Ordering::SeqCst), 1);
+  loader.register_dynamic_artifact(make_registration(&package.directory, &package.key));
+  let dynamic_id = ProviderId::dynamic(ArtifactId::new("demo").expect("id"), id.clone());
+  loader.set_choice(&id, Some(dynamic_id.clone()));
+  let report = loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("two"),
+  )]));
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  assert_eq!(outcome.action, PluginAction::Loaded);
+  assert_eq!(loader.effective_provider(&id), Some(dynamic_id));
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 1);
+  // The built-in provider was released on switch.
+  assert_eq!(
+    *builtin_events.lock().expect("events"),
+    vec!["load:demo.alpha", "release:demo.alpha"]
+  );
+  // Switching back releases the dynamic provider and its code handle.
+  loader.set_choice(
+    &id,
+    Some(ProviderId::builtin(
+      ArtifactId::new("builtin-demo").expect("id"),
+      id.clone(),
+    )),
+  );
+  let report = loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("three"),
+  )]));
+  assert_eq!(
+    report.outcome(&id).expect("outcome").status,
+    PluginStatus::Loaded
+  );
+  assert_eq!(builtin_loaded.load(Ordering::SeqCst), 2);
+  assert_eq!(host.handles(&ArtifactId::new("demo").expect("id")), 0);
+}
+
+#[test]
+fn invalid_configuration_for_a_loaded_plugin_keeps_the_old_provider_serving() {
+  let (builtin, loaded, events) =
+    builtin_plugin("demo.alpha", NodeKind::Singleton, UpdateMode::InPlace);
+  let mut loader = Loader::new(LoaderConfig {
+    host: host(),
+    kernel: None,
+    builtins: vec![BuiltinArtifact {
+      id: ArtifactId::new("demo").expect("id"),
+      version: "1.0.0".parse().expect("version"),
+      plugins: vec![builtin],
+    }],
+  });
+  let id = plugin("demo.alpha");
+  loader.reconcile(&configurations(vec![(
+    "demo.alpha",
+    singleton_config("one"),
+  )]));
+  let mut invalid = EffectiveConfigurations::new();
+  invalid.insert(id.clone(), PluginConfigInput::Invalid);
+  let report = loader.reconcile(&invalid);
+  let outcome = report.outcome(&id).expect("outcome");
+  assert_eq!(outcome.action, PluginAction::Unchanged);
+  assert_eq!(outcome.status, PluginStatus::Loaded);
+  assert_eq!(loaded.load(Ordering::SeqCst), 1);
+  assert_eq!(*events.lock().expect("events"), vec!["load:demo.alpha"]);
+}
+
+#[test]
 fn a_second_version_of_the_same_artifact_is_rejected_until_the_first_is_removed() {
   let dir = tempfile::tempdir().expect("tempdir");
   let mut first = make_manifest(
