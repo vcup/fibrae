@@ -193,6 +193,64 @@ fn no_configuration_yields_schema_defaults_for_a_singleton() {
 }
 
 #[test]
+fn defaults_are_not_materialized_as_nodes() {
+  // No declarations at all: the implicit singleton's effective value is the
+  // schema default, but no node, declaration, or opaque entry is created for
+  // it, and the registry keeps its schema.
+  let registry = webui_registry();
+  let composition = compose(&registry, single_file_source("version 1\n"), Vec::new());
+  assert!(!composition.has_errors(), "{:?}", composition.diagnostics());
+  assert!(composition.diagnostics().is_empty());
+  assert!(composition.declaration_chains().is_empty());
+  assert!(composition.missing_plugins().is_empty());
+  // The source set has only the file that was read; nothing was added for the
+  // default value.
+  assert_eq!(composition.source_set().files.len(), 1);
+  assert_eq!(composition.source_set().files[0].content, "version 1\n");
+  // The implicit singleton reads as the schema defaults.
+  let expected = mapping(vec![
+    ("enabled", Value::Bool(true)),
+    ("port", Value::Integer(8080)),
+  ]);
+  assert_eq!(
+    composition
+      .effective_configuration(&id("webui"), false)
+      .expect("effective configuration"),
+    EffectiveConfiguration::Singleton(expected)
+  );
+  // A dictionary or array with no declarations has no instances at all, and
+  // its schema default is not materialized either.
+  let list_registry = PluginRegistry::new([
+    registration("webui", NodeKind::Singleton, Some(webui_schema())),
+    registration("audio.filter", NodeKind::Dictionary, Some(audio_schema())),
+    registration("audio.hooks", NodeKind::Array, Some(noise_schema())),
+  ])
+  .expect("valid registry");
+  let composition = compose(
+    &list_registry,
+    single_file_source("version 1\n"),
+    Vec::new(),
+  );
+  assert!(!composition.has_errors(), "{:?}", composition.diagnostics());
+  assert!(composition.declaration_chains().is_empty());
+  assert_eq!(
+    composition
+      .effective_configuration(&id("audio.filter"), false)
+      .expect("dictionary effective"),
+    EffectiveConfiguration::Dictionary(Vec::new())
+  );
+  assert_eq!(
+    composition
+      .effective_configuration(&id("audio.hooks"), false)
+      .expect("array effective"),
+    EffectiveConfiguration::Array(Vec::new())
+  );
+  // Only the implicit singleton appears; no chain or node exists for the
+  // unconfigured dictionary and array.
+  assert!(composition.declaration_chains().is_empty());
+}
+
+#[test]
 fn explicit_singleton_values_overlay_defaults() {
   let registry = webui_registry();
   let declaration = with_props(

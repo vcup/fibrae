@@ -150,6 +150,9 @@ fn dependency_closure_has_no_forbidden_crate() {
     "ratatui",
     "crossterm",
     "egui",
+    "iced",
+    "gtk",
+    "web-sys",
     "reqwest",
     "ureq",
     "git2",
@@ -169,6 +172,7 @@ fn public_api_and_tests_have_no_removed_vocabulary() {
   let mut files = Vec::new();
   collect(&crate_dir.join("src"), &mut files);
   collect(&crate_dir.join("tests"), &mut files);
+  collect(&crate_dir.join("examples"), &mut files);
   let forbidden_words = [
     "plan",
     "plans",

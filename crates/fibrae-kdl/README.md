@@ -17,9 +17,10 @@ formatting. The crate depends only on `fibrae-config` and `kdl`.
   diagnostics, and the include depth limit of 64. Namespace blocks group
   child namespaces, plugin nodes, and includes; `// namespace: <path>` is an
   optional line-comment marker recognized only as the first content of a
-  block, ignored on read, and corrected only when saving a file edited through
-  the structured API. Structured edits are format-preserving and target an
-  explicit file; raw edits use caller text and do not rewrite comments. Raw
+  block and ignored on read. A structured edit corrects the marker in the
+  in-memory candidate and saving writes the corrected text; unedited files and
+  raw edits never rewrite comments. Structured edits are format-preserving and
+  target an explicit file; raw edits use caller text. Raw
   reads replace secret values with the reserved `SECRET_PLACEHOLDER`; an
   unmodified placeholder is preserved on save and a changed placeholder is
   rejected unless the caller revealed the secret or used a structured secret

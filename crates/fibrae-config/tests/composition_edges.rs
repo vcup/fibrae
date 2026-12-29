@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 use fibrae_config::{
   AdditionalFields, ChangeKind, ConfigError, ConfigPath, EditChange, EditTarget, FieldAssignment,
-  FieldPlacement, FieldSchema, Mapping, NodeKind, ParsedNode, ParsedProperty, PluginId,
-  PluginRegistration, PluginRegistry, PluginSchema, RawEdit, ResolvedEditTarget, SecretEdit,
-  SemanticDiff, SourceFile, SourceSet, Span, StructuredEdit, Value, ValueSchema, compose,
-  compose_with_diagnostics,
+  FieldPlacement, FieldSchema, IncludeSite, Mapping, NodeKind, ParsedNode, ParsedProperty,
+  PluginId, PluginRegistration, PluginRegistry, PluginSchema, RawEdit, ResolvedEditTarget,
+  SecretEdit, SemanticDiff, SourceFile, SourceSet, Span, StructuredEdit, Value, ValueSchema,
+  compose, compose_with_diagnostics,
 };
 
 const FILE_A: &str = "/etc/fibrae/a.kdl";
@@ -852,18 +852,32 @@ fn composition_types_round_trip_through_serde_json() {
     serde_json::from_str::<SemanticDiff>(&json).expect("diff deserializes"),
     diff
   );
+}
+
+#[test]
+fn source_files_hide_contents_from_debug_output() {
+  // Source files are not transport views: their Debug output names paths and
+  // include sites without printing file contents, which may contain secrets.
   let source_set = SourceSet {
     roots: vec![PathBuf::from(FILE_A)],
     files: vec![SourceFile {
       path: PathBuf::from(FILE_A),
-      content: "version 1\n".into(),
+      content: "version 1\nwebui token=\"hunter2-secret\"\n".into(),
       root_index: 0,
-      include_site: None,
+      include_site: Some(IncludeSite {
+        file: PathBuf::from(FILE_B),
+        span: Span { start: 1, end: 2 },
+        path: "a.kdl".into(),
+      }),
     }],
   };
-  let json = serde_json::to_string(&source_set).expect("source set serializes");
-  assert_eq!(
-    serde_json::from_str::<SourceSet>(&json).expect("source set deserializes"),
-    source_set
-  );
+  let rendered = format!("{source_set:?}");
+  assert!(!rendered.contains("hunter2"), "{rendered}");
+  assert!(!rendered.contains("webui token"), "{rendered}");
+  assert!(rendered.contains(FILE_A), "{rendered}");
+  assert!(rendered.contains("a.kdl"), "{rendered}");
+  let file_rendered = format!("{:?}", source_set.files[0]);
+  assert!(!file_rendered.contains("hunter2"), "{file_rendered}");
+  assert!(file_rendered.contains(FILE_A), "{file_rendered}");
+  assert!(file_rendered.contains("root_index: 0"), "{file_rendered}");
 }

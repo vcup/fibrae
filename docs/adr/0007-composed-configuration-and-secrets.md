@@ -35,22 +35,29 @@ superseded by this decision.
   produce no validation warning, and report missing plugins. Defaults are
   computed on read and never materialized as nodes.
 - Structured edits and raw edits share parsing, validation, and semantic diff.
-  Structured edits target an explicit file, preserve untouched bytes, refuse
-  edits that cannot preserve them, and correct namespace markers only when
-  saving an edited file. Raw edits are caller-supplied full text and do not
-  rewrite comments. Validate, apply, and save are separate operations with no
-  expected hash; a failed apply leaves the old configuration and plugin state
-  in place, and a failed save does not roll back an applied runtime.
-- `Value::Redacted` and the old redaction path are removed. Secret reads
-  return a masked view by default using the field's `SecretMask`; an explicit
-  reveal returns the raw value, and fibrae performs no authorization, access
-  control, or audit for reveal. Structured secret edits use Keep, Set, and
+  Structured edits target an explicit file, preserve untouched bytes, and refuse
+  edits that cannot preserve them. A structured edit corrects namespace markers
+  in the in-memory candidate; saving writes the corrected text, so a file on
+  disk is rewritten only when it is saved, unedited files are never rewritten,
+  and raw edits never rewrite comments. Raw edits are caller-supplied full text.
+  Validate, apply, and save are separate operations with no expected hash; a
+  failed apply leaves the old configuration and plugin state in place, and a
+  failed save does not roll back an applied runtime.
+- `Value::Redacted` and the old redaction path are removed. A secret field
+  must have a string schema: a masked or placeholder representation exists only
+  for strings, so a non-string secret is rejected as a schema error. Secret
+  reads return a masked view by default using the field's `SecretMask`; an
+  explicit reveal returns the raw value, and fibrae performs no authorization,
+  access control, or audit for reveal. Structured secret edits use Keep, Set, and
   Clear, so a secret can change without being read. Raw reads substitute a
   reserved placeholder; an unmodified placeholder is preserved on save, and a
   changed, removed, or newly introduced placeholder is rejected unless the
   caller revealed the secret or used a structured secret edit.
 - Logs, errors, history, diagnostics, previews, and ordinary reads never
-  contain secret values or complete configuration values. The source-set hash
+  contain secret values or complete configuration values. Source files carry
+  raw file contents, so a source file or source set is not a transport view:
+  its `Debug` output omits contents and it has no serde implementation. The
+  source-set hash
   covers ordered roots, include expansion, file paths, contents, and repeated
   expansions. The semantic hash covers effective configuration, plugin IDs,
   instance IDs, array order, and opaque declarations, ignores comments,

@@ -199,7 +199,18 @@ fn the_closure_helper_sees_workspace_crates() {
       "the manager closure must contain {expected}: {closure:?}"
     );
   }
-  for forbidden in ["kdl", "fibrae-kdl", "fibrae-watcher", "notify"] {
+  for forbidden in [
+    "kdl",
+    "fibrae-kdl",
+    "fibrae-watcher",
+    "notify",
+    "iced",
+    "gtk",
+    "web-sys",
+    "reqwest",
+    "ureq",
+    "git2",
+  ] {
     assert!(
       !closure.contains(forbidden),
       "the manager closure must not contain {forbidden}: {closure:?}"
@@ -284,7 +295,7 @@ fn workspace_sources_and_tests_have_no_retired_vocabulary() {
   let root = workspace_root();
   let mut files = Vec::new();
   for crate_name in SCANNED_CRATES {
-    for directory in ["src", "tests"] {
+    for directory in ["src", "tests", "examples"] {
       source_files(
         &root.join("crates").join(crate_name).join(directory),
         &mut files,

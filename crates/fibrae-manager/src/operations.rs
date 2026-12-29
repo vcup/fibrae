@@ -70,6 +70,8 @@ pub(crate) struct UninstallWork {
   pub(crate) artifact_changes: Vec<ArtifactChange>,
   /// Changes reported when the removal completes.
   pub(crate) package_changes: Vec<PackageChange>,
+  /// Applied configuration to restore when a deferred uninstall fails.
+  pub(crate) revert: Option<ConfigRevert>,
 }
 
 /// The result of reconciling a configuration candidate against the loader.
@@ -79,6 +81,8 @@ struct ConfigAttempt {
   diagnostics: Vec<Diagnostic>,
   pending: Option<PendingWork>,
   revert: Option<ConfigRevert>,
+  restart_required: bool,
+  recovery_required: bool,
 }
 
 /// Applied configuration saved so a failed deferred reload can restore it.
@@ -541,6 +545,8 @@ impl Inner {
       diagnostics,
       pending,
       revert,
+      restart_required,
+      recovery_required,
     } = match outcome {
       Ok(outcome) => outcome,
       Err(error) => {
@@ -584,8 +590,8 @@ impl Inner {
       plugin_outcomes,
       warnings,
       diagnostics,
-      restart_required: false,
-      recovery_required: false,
+      restart_required,
+      recovery_required,
       events: Vec::new(),
       pending: pending.unwrap_or(PendingWork::None),
     };
@@ -637,7 +643,6 @@ impl Inner {
     previous_configuration: &ConfigurationState,
     warnings: &mut Vec<String>,
   ) -> Result<ConfigAttempt, ManagerError> {
-    let mut loader = self.lock_loader()?;
     let old_inputs = configuration_inputs(previous_configuration.applied.as_ref());
     let new_inputs = configuration_inputs(Some(new_applied));
     let mut affected: BTreeSet<PluginId> = old_inputs
@@ -653,10 +658,14 @@ impl Inner {
         affected.insert(plugin_id.clone());
       }
     }
-    let report = loader.reconcile(&new_inputs);
-    let in_progress = loader.in_progress();
-    self.cache_loader(&loader);
-    drop(loader);
+    // Reconcile with the loader out of its slot: no in-memory manager lock is
+    // held while provider callbacks run.
+    let (report, in_progress) = self.with_loader(|loader| {
+      let report = loader.reconcile(&new_inputs);
+      let in_progress = loader.in_progress();
+      self.cache_loader(loader);
+      (report, in_progress)
+    })?;
     let outcomes: Vec<PluginOutcome> = report
       .outcomes
       .iter()
@@ -667,10 +676,12 @@ impl Inner {
       .diagnostics
       .iter()
       .any(|diagnostic| diagnostic.severity == fibrae_config::Severity::Error);
+    let restart_required = report.restart_required;
+    let recovery_required = report.recovery_required;
     let failed = config_errors
       || outcomes.iter().any(|outcome| !outcome_ok(outcome))
-      || report.restart_required
-      || report.recovery_required;
+      || restart_required
+      || recovery_required;
     let mut diagnostics = new_applied.diagnostics.clone();
     diagnostics.extend(loader_diagnostics(&report.diagnostics));
     if failed {
@@ -691,6 +702,8 @@ impl Inner {
         diagnostics,
         pending: None,
         revert: None,
+        restart_required,
+        recovery_required,
       });
     }
     let pending = if in_progress {
@@ -714,6 +727,8 @@ impl Inner {
       diagnostics,
       pending,
       revert,
+      restart_required,
+      recovery_required,
     })
   }
 
@@ -780,11 +795,12 @@ impl Inner {
       PendingWork::None => Ok(record.result.clone()),
       PendingWork::Reload(work) => {
         let ReloadWork { plugin_ids, revert } = *work;
-        let mut loader = self.lock_loader_blocking();
-        let report = loader.poll();
-        let in_progress = loader.in_progress();
-        self.cache_loader(&loader);
-        drop(loader);
+        let (report, in_progress) = self.with_loader(|loader| {
+          let report = loader.poll();
+          let in_progress = loader.in_progress();
+          self.cache_loader(loader);
+          (report, in_progress)
+        })?;
         let mut outcomes: BTreeMap<PluginId, PluginOutcome> = record
           .result
           .plugin_outcomes
@@ -844,57 +860,60 @@ impl Inner {
           versions,
           artifact_changes,
           package_changes,
+          revert,
         } = *work;
-        let mut loader = self.lock_loader_blocking();
-        let report = loader.poll();
+        let installed = self.store.installed()?;
+        let inputs = self.config_inputs();
         let mut outcomes: BTreeMap<PluginId, PluginOutcome> = record
           .result
           .plugin_outcomes
           .iter()
           .map(|outcome| (outcome.plugin_id.clone(), outcome.clone()))
           .collect();
-        for outcome in &report.outcomes {
-          outcomes.insert(outcome.plugin_id.clone(), outcome.clone());
-        }
-        let mut diagnostics = loader_diagnostics(&report.diagnostics);
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
         let mut pending = false;
         let mut release_failed = false;
-        for target in &targets {
-          let id = artifact_id(target)?;
-          let status = loader.remove_dynamic_artifact(&id);
-          for outcome in &status.outcomes {
+        let mut warnings: Vec<String> = Vec::new();
+        let (in_progress, reconcile) = self.with_loader(|loader| {
+          let report = loader.poll();
+          for outcome in &report.outcomes {
             outcomes.insert(outcome.plugin_id.clone(), outcome.clone());
           }
-          diagnostics.extend(loader_diagnostics(&status.diagnostics));
-          if status.reloads_in_progress || status.code_handles > 0 {
-            pending = true;
+          diagnostics.extend(loader_diagnostics(&report.diagnostics));
+          for target in &targets {
+            let id = artifact_id(target)?;
+            let status = loader.remove_dynamic_artifact(&id);
+            for outcome in &status.outcomes {
+              outcomes.insert(outcome.plugin_id.clone(), outcome.clone());
+            }
+            diagnostics.extend(loader_diagnostics(&status.diagnostics));
+            if status.reloads_in_progress || status.code_handles > 0 {
+              pending = true;
+            }
+            if status.release_failed {
+              release_failed = true;
+            }
           }
-          if status.release_failed {
-            release_failed = true;
+          let in_progress = loader.in_progress();
+          let reconcile = loader.reconcile(&inputs);
+          for outcome in &reconcile.outcomes {
+            outcomes.insert(outcome.plugin_id.clone(), outcome.clone());
           }
-        }
-        let in_progress = loader.in_progress();
-        let installed = self.store.installed()?;
-        let inputs = self.config_inputs();
-        let reconcile = loader.reconcile(&inputs);
-        for outcome in &reconcile.outcomes {
-          outcomes.insert(outcome.plugin_id.clone(), outcome.clone());
-        }
-        diagnostics.extend(loader_diagnostics(&reconcile.diagnostics));
-        let mut warnings: Vec<String> = Vec::new();
-        if let Some(configuration) = self.recompose_applied(
-          &loader,
-          &installed,
-          &record.target_state.selected,
-          &mut warnings,
-        ) {
-          *self
-            .configuration
-            .lock()
-            .expect("manager configuration lock") = configuration;
-        }
-        self.cache_loader(&loader);
-        drop(loader);
+          diagnostics.extend(loader_diagnostics(&reconcile.diagnostics));
+          if let Some(configuration) = self.recompose_applied(
+            loader,
+            &installed,
+            &record.target_state.selected,
+            &mut warnings,
+          ) {
+            *self
+              .configuration
+              .lock()
+              .expect("manager configuration lock") = configuration;
+          }
+          self.cache_loader(loader);
+          Ok::<_, ManagerError>((in_progress, reconcile))
+        })??;
         record.result.plugin_outcomes = outcomes.into_values().collect();
         record.result.diagnostics.extend(diagnostics);
         record.result.warnings.extend(warnings);
@@ -904,6 +923,12 @@ impl Inner {
           return Ok(record.result.clone());
         }
         if release_failed {
+          if let Some(revert) = revert {
+            *self
+              .configuration
+              .lock()
+              .expect("manager configuration lock") = revert.configuration;
+          }
           let result = self.complete_record(record, false, Some(codes::ARTIFACT.to_owned()))?;
           self.emit_all(&record.events);
           return Ok(result);
@@ -961,6 +986,14 @@ impl Inner {
         payload_digest: record.entry.payload_digest.clone(),
       }
     };
+    if !succeeded {
+      // A failed deferred operation reports only what actually happened: the
+      // success events recorded before deferral are dropped, and artifact
+      // changes are cleared because the selection was not committed. Package
+      // changes stay factual: an installed package remains in the store.
+      record.events.clear();
+      record.result.artifact_changes.clear();
+    }
     state.revision = record.previous_state.revision + 1;
     state.history.push(entry.clone());
     trim_history(&mut state.history);
@@ -1084,26 +1117,27 @@ impl Inner {
       installed.to_vec()
     };
     let mut warnings: Vec<String> = Vec::new();
-    let mut loader = self.lock_loader_blocking();
-    sync_registrations(
-      self,
-      &mut loader,
-      &installed_owned,
-      &previous_state.selected,
-      &mut warnings,
-    )?;
-    for (plugin_id, provider) in &previous_state.choices {
-      let plugin_id = parse_plugin_id(plugin_id)?;
-      loader.set_choice(&plugin_id, Some(provider.clone()));
-    }
-    for (plugin_id, enabled) in &previous_state.enabled {
-      let plugin_id = parse_plugin_id(plugin_id)?;
-      loader.set_enabled(&plugin_id, *enabled);
-    }
     let inputs = self.config_inputs();
-    let report = loader.reconcile(&inputs);
-    self.cache_loader(&loader);
-    Ok(loader_diagnostics(&report.diagnostics))
+    self.with_loader(|loader| {
+      sync_registrations(
+        self,
+        loader,
+        &installed_owned,
+        &previous_state.selected,
+        &mut warnings,
+      )?;
+      for (plugin_id, provider) in &previous_state.choices {
+        let plugin_id = parse_plugin_id(plugin_id)?;
+        loader.set_choice(&plugin_id, Some(provider.clone()));
+      }
+      for (plugin_id, enabled) in &previous_state.enabled {
+        let plugin_id = parse_plugin_id(plugin_id)?;
+        loader.set_enabled(&plugin_id, *enabled);
+      }
+      let report = loader.reconcile(&inputs);
+      self.cache_loader(loader);
+      Ok::<_, ManagerError>(loader_diagnostics(&report.diagnostics))
+    })?
   }
 
   /// Check that planned plugin declarations can be registered.
@@ -1237,27 +1271,28 @@ impl Inner {
       .lock()
       .expect("manager configuration lock")
       .clone();
-    let mut loader = self.lock_loader()?;
-    let unload_outcomes = sync_registrations(
-      self,
-      &mut loader,
-      &installed_now,
-      &new_state.selected,
-      &mut warnings,
-    )?;
-    if let Some(configuration) =
-      self.recompose_applied(&loader, &installed_now, &new_state.selected, &mut warnings)
-    {
-      *self
-        .configuration
-        .lock()
-        .expect("manager configuration lock") = configuration;
-    }
-    let inputs = self.config_inputs();
-    let report = loader.reconcile(&inputs);
-    let in_progress = loader.in_progress();
-    self.cache_loader(&loader);
-    drop(loader);
+    let (unload_outcomes, report, in_progress) = self.with_loader(|loader| {
+      let unload_outcomes = sync_registrations(
+        self,
+        loader,
+        &installed_now,
+        &new_state.selected,
+        &mut warnings,
+      )?;
+      if let Some(configuration) =
+        self.recompose_applied(loader, &installed_now, &new_state.selected, &mut warnings)
+      {
+        *self
+          .configuration
+          .lock()
+          .expect("manager configuration lock") = configuration;
+      }
+      let inputs = self.config_inputs();
+      let report = loader.reconcile(&inputs);
+      let in_progress = loader.in_progress();
+      self.cache_loader(loader);
+      Ok::<_, ManagerError>((unload_outcomes, report, in_progress))
+    })??;
     let attempt_views = self.current_views();
     let affected =
       affected_for_registry(intent, views_before, artifacts_before, &new_state.selected);
@@ -1331,7 +1366,11 @@ impl Inner {
     let pending = if in_progress {
       PendingWork::Reload(Box::new(ReloadWork {
         plugin_ids: affected.iter().cloned().collect(),
-        revert: None,
+        // A deferred selection failure restores the previous configuration as
+        // well as the previous runtime.
+        revert: Some(ConfigRevert {
+          configuration: previous_configuration,
+        }),
       }))
     } else {
       PendingWork::None
@@ -1377,37 +1416,38 @@ impl Inner {
       .lock()
       .expect("manager configuration lock")
       .clone();
-    let mut loader = self.lock_loader()?;
+    let installed = self.store.installed()?;
+    let inputs = self.config_inputs();
     let mut outcomes: Vec<PluginOutcome> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut pending = false;
     let mut release_failed = false;
-    for target in targets {
-      let id = artifact_id(target)?;
-      let status = loader.remove_dynamic_artifact(&id);
-      outcomes.extend(status.outcomes.clone());
-      diagnostics.extend(loader_diagnostics(&status.diagnostics));
-      if status.reloads_in_progress || status.code_handles > 0 {
-        pending = true;
+    let (report, in_progress) = self.with_loader(|loader| {
+      for target in targets {
+        let id = artifact_id(target)?;
+        let status = loader.remove_dynamic_artifact(&id);
+        outcomes.extend(status.outcomes.clone());
+        diagnostics.extend(loader_diagnostics(&status.diagnostics));
+        if status.reloads_in_progress || status.code_handles > 0 {
+          pending = true;
+        }
+        if status.release_failed {
+          release_failed = true;
+        }
       }
-      if status.release_failed {
-        release_failed = true;
+      if let Some(configuration) =
+        self.recompose_applied(loader, &installed, &new_state.selected, &mut warnings)
+      {
+        *self
+          .configuration
+          .lock()
+          .expect("manager configuration lock") = configuration;
       }
-    }
-    let installed = self.store.installed()?;
-    if let Some(configuration) =
-      self.recompose_applied(&loader, &installed, &new_state.selected, &mut warnings)
-    {
-      *self
-        .configuration
-        .lock()
-        .expect("manager configuration lock") = configuration;
-    }
-    let inputs = self.config_inputs();
-    let report = loader.reconcile(&inputs);
-    let in_progress = loader.in_progress();
-    self.cache_loader(&loader);
-    drop(loader);
+      let report = loader.reconcile(&inputs);
+      let in_progress = loader.in_progress();
+      self.cache_loader(loader);
+      Ok::<_, ManagerError>((report, in_progress))
+    })??;
     let attempt_views = self.current_views();
     let affected =
       affected_for_registry(intent, views_before, artifacts_before, &new_state.selected);
@@ -1419,6 +1459,43 @@ impl Inner {
       || report.recovery_required;
     let artifact_changes: Vec<ArtifactChange> = intent.artifact_changes.clone();
     let package_changes: Vec<PackageChange> = intent.package_changes.clone();
+    if failed {
+      // A failed uninstall keeps the previous selection and restores the old
+      // runtime and configuration. A failed release reports recovery required
+      // while the code remains mapped; the selection is kept so a retry can
+      // remove the artifact once the handle drains.
+      *self
+        .configuration
+        .lock()
+        .expect("manager configuration lock") = previous_configuration;
+      if let Ok(restore) = self.restore_runtime(previous_state, &[]) {
+        diagnostics.extend(restore);
+      }
+      let error_code = outcomes
+        .iter()
+        .find(|outcome| !outcome_ok(outcome))
+        .map(outcome_error_code)
+        .or_else(|| Some(codes::ARTIFACT.to_owned()));
+      let plugin_changes = plugin_changes(&outcomes, &attempt_views, &previous_state.enabled);
+      return Ok(Applied {
+        state: previous_state.clone(),
+        succeeded: false,
+        error_code,
+        history_version: None,
+        history_signer: None,
+        history_payload_digest: None,
+        artifact_changes: Vec::new(),
+        package_changes: Vec::new(),
+        plugin_changes,
+        plugin_outcomes: outcomes,
+        warnings,
+        diagnostics,
+        restart_required: report.restart_required,
+        recovery_required: release_failed || report.recovery_required,
+        events: Vec::new(),
+        pending: PendingWork::None,
+      });
+    }
     if pending || in_progress {
       let plugin_changes = plugin_changes(&outcomes, &attempt_views, &new_state.enabled);
       return Ok(Applied {
@@ -1442,40 +1519,11 @@ impl Inner {
           versions: versions.to_vec(),
           artifact_changes,
           package_changes,
+          // A failed deferred uninstall restores the previous configuration.
+          revert: Some(ConfigRevert {
+            configuration: previous_configuration,
+          }),
         })),
-      });
-    }
-    if failed {
-      *self
-        .configuration
-        .lock()
-        .expect("manager configuration lock") = previous_configuration;
-      if let Ok(restore) = self.restore_runtime(previous_state, &[]) {
-        diagnostics.extend(restore);
-      }
-      let error_code = outcomes
-        .iter()
-        .find(|outcome| !outcome_ok(outcome))
-        .map(outcome_error_code)
-        .or_else(|| Some(codes::ARTIFACT.to_owned()));
-      let plugin_changes = plugin_changes(&outcomes, &attempt_views, &new_state.enabled);
-      return Ok(Applied {
-        state: new_state,
-        succeeded: false,
-        error_code,
-        history_version: None,
-        history_signer: None,
-        history_payload_digest: None,
-        artifact_changes: Vec::new(),
-        package_changes: Vec::new(),
-        plugin_changes,
-        plugin_outcomes: outcomes,
-        warnings,
-        diagnostics,
-        restart_required: report.restart_required,
-        recovery_required: true,
-        events: Vec::new(),
-        pending: PendingWork::None,
       });
     }
     let mut events: Vec<Event> = Vec::new();
@@ -1534,22 +1582,23 @@ impl Inner {
       .expect("manager configuration lock")
       .clone();
     let mut warnings = intent.warnings.clone();
-    let mut loader = self.lock_loader()?;
-    loader.set_choice(plugin_id, Some(provider.clone()));
     let installed = self.store.installed()?;
-    if let Some(configuration) =
-      self.recompose_applied(&loader, &installed, &new_state.selected, &mut warnings)
-    {
-      *self
-        .configuration
-        .lock()
-        .expect("manager configuration lock") = configuration;
-    }
     let inputs = self.config_inputs();
-    let report = loader.reconcile(&inputs);
-    let in_progress = loader.in_progress();
-    self.cache_loader(&loader);
-    drop(loader);
+    let (report, in_progress) = self.with_loader(|loader| {
+      loader.set_choice(plugin_id, Some(provider.clone()));
+      if let Some(configuration) =
+        self.recompose_applied(loader, &installed, &new_state.selected, &mut warnings)
+      {
+        *self
+          .configuration
+          .lock()
+          .expect("manager configuration lock") = configuration;
+      }
+      let report = loader.reconcile(&inputs);
+      let in_progress = loader.in_progress();
+      self.cache_loader(loader);
+      Ok::<_, ManagerError>((report, in_progress))
+    })??;
     let attempt_views = self.current_views();
     let affected: BTreeSet<PluginId> = [plugin_id.clone()].into_iter().collect();
     let outcomes = collect_outcomes(&[], &report.outcomes, &affected);
@@ -1561,14 +1610,15 @@ impl Inner {
       *self
         .configuration
         .lock()
-        .expect("manager configuration lock") = previous_configuration;
-      let mut loader = self.lock_loader_blocking();
-      loader.set_choice(plugin_id, previous_choice);
+        .expect("manager configuration lock") = previous_configuration.clone();
       let inputs = self.config_inputs();
-      let restore = loader.reconcile(&inputs);
-      diagnostics.extend(loader_diagnostics(&restore.diagnostics));
-      self.cache_loader(&loader);
-      drop(loader);
+      let restore = self.with_loader(|loader| {
+        loader.set_choice(plugin_id, previous_choice);
+        let restore = loader.reconcile(&inputs);
+        self.cache_loader(loader);
+        loader_diagnostics(&restore.diagnostics)
+      })?;
+      diagnostics.extend(restore);
       let error_code = outcomes
         .iter()
         .find(|outcome| !outcome_ok(outcome))
@@ -1599,7 +1649,11 @@ impl Inner {
     let pending = if in_progress {
       PendingWork::Reload(Box::new(ReloadWork {
         plugin_ids: affected.into_iter().collect(),
-        revert: None,
+        // A failed deferred provider switch restores the previous configuration
+        // as well as the previous choice.
+        revert: Some(ConfigRevert {
+          configuration: previous_configuration,
+        }),
       }))
     } else {
       PendingWork::None
@@ -1651,22 +1705,23 @@ impl Inner {
       .expect("manager configuration lock")
       .clone();
     let mut warnings = intent.warnings.clone();
-    let mut loader = self.lock_loader()?;
-    loader.set_enabled(plugin_id, enabled);
     let installed = self.store.installed()?;
-    if let Some(configuration) =
-      self.recompose_applied(&loader, &installed, &new_state.selected, &mut warnings)
-    {
-      *self
-        .configuration
-        .lock()
-        .expect("manager configuration lock") = configuration;
-    }
     let inputs = self.config_inputs();
-    let report = loader.reconcile(&inputs);
-    let in_progress = loader.in_progress();
-    self.cache_loader(&loader);
-    drop(loader);
+    let (report, in_progress) = self.with_loader(|loader| {
+      loader.set_enabled(plugin_id, enabled);
+      if let Some(configuration) =
+        self.recompose_applied(loader, &installed, &new_state.selected, &mut warnings)
+      {
+        *self
+          .configuration
+          .lock()
+          .expect("manager configuration lock") = configuration;
+      }
+      let report = loader.reconcile(&inputs);
+      let in_progress = loader.in_progress();
+      self.cache_loader(loader);
+      Ok::<_, ManagerError>((report, in_progress))
+    })??;
     let attempt_views = self.current_views();
     let affected: BTreeSet<PluginId> = [plugin_id.clone()].into_iter().collect();
     let mut outcomes = collect_outcomes(&[], &report.outcomes, &affected);
@@ -1708,14 +1763,15 @@ impl Inner {
       *self
         .configuration
         .lock()
-        .expect("manager configuration lock") = previous_configuration;
-      let mut loader = self.lock_loader_blocking();
-      loader.set_enabled(plugin_id, previous_enabled.unwrap_or(true));
+        .expect("manager configuration lock") = previous_configuration.clone();
       let inputs = self.config_inputs();
-      let restore = loader.reconcile(&inputs);
-      diagnostics.extend(loader_diagnostics(&restore.diagnostics));
-      self.cache_loader(&loader);
-      drop(loader);
+      let restore = self.with_loader(|loader| {
+        loader.set_enabled(plugin_id, previous_enabled.unwrap_or(true));
+        let restore = loader.reconcile(&inputs);
+        self.cache_loader(loader);
+        loader_diagnostics(&restore.diagnostics)
+      })?;
+      diagnostics.extend(restore);
       let error_code = outcomes
         .iter()
         .find(|outcome| !outcome_ok(outcome))
@@ -1748,7 +1804,11 @@ impl Inner {
     let pending = if in_progress {
       PendingWork::Reload(Box::new(ReloadWork {
         plugin_ids: affected.into_iter().collect(),
-        revert: None,
+        // A failed deferred enablement restores the previous configuration as
+        // well as the previous enablement.
+        revert: Some(ConfigRevert {
+          configuration: previous_configuration,
+        }),
       }))
     } else {
       PendingWork::None

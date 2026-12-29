@@ -74,6 +74,11 @@ pub(crate) fn compose_registry(
 /// Build per-plugin configuration inputs for the loader from an applied
 /// composition. Raw values are passed to the loader only; nothing here is
 /// persisted or exposed in views.
+///
+/// Opaque nodes naming an unprovided plugin ID are passed with no value so the
+/// loader reports them as NotLoaded(Missing). Configuration stays portable
+/// across installations: a plugin ID named by configuration has a plugin view
+/// even when no artifact provides it.
 pub(crate) fn configuration_inputs(
   applied: Option<&AppliedConfiguration>,
 ) -> EffectiveConfigurations {
@@ -94,6 +99,11 @@ pub(crate) fn configuration_inputs(
       }
       Err(_) => {}
     }
+  }
+  for plugin_id in applied.composition.missing_plugins() {
+    inputs
+      .entry(plugin_id.clone())
+      .or_insert(PluginConfigInput::Value(fibrae_abi::GenericValue::Null));
   }
   inputs
 }

@@ -712,6 +712,197 @@ fn gated_builtin_artifact(
   }
 }
 
+// --- providers with configurable failure modes --------------------------
+
+/// A built-in provider whose reload handoff reports failure on its second
+/// observation, so a deferred operation can fail during poll.
+struct FailingReloadProvider {
+  name: String,
+  loaded: Arc<Mutex<Vec<String>>>,
+}
+
+struct FailingReloadInstance {
+  reloading: bool,
+  step: u64,
+}
+
+impl Provider for FailingReloadProvider {
+  fn load(
+    &self,
+    _config: GenericValue,
+    _host: &ProviderHost,
+  ) -> Result<Box<dyn ProviderInstance>, ProviderError> {
+    self
+      .loaded
+      .lock()
+      .expect("loaded lock")
+      .push(self.name.clone());
+    Ok(Box::new(FailingReloadInstance {
+      reloading: false,
+      step: 0,
+    }))
+  }
+}
+
+impl ProviderInstance for FailingReloadInstance {
+  fn configure(&mut self, _config: GenericValue) -> Result<(), ProviderError> {
+    Ok(())
+  }
+
+  fn reload(&mut self, _config: GenericValue) -> Result<(), ProviderError> {
+    self.reloading = true;
+    self.step = 0;
+    Ok(())
+  }
+
+  fn observe(&mut self) -> ProviderObservation {
+    if !self.reloading {
+      return ProviderObservation {
+        state: "ready".to_owned(),
+        new_ready: true,
+        old_ready: true,
+        failed: false,
+        restart_required: false,
+        recovery_required: false,
+      };
+    }
+    self.step += 1;
+    if self.step >= 2 {
+      self.reloading = false;
+      return ProviderObservation {
+        state: "failed".to_owned(),
+        new_ready: false,
+        old_ready: false,
+        failed: true,
+        restart_required: false,
+        recovery_required: false,
+      };
+    }
+    ProviderObservation {
+      state: format!("reloading:step={}", self.step),
+      new_ready: false,
+      old_ready: false,
+      failed: false,
+      restart_required: false,
+      recovery_required: false,
+    }
+  }
+
+  fn release(&mut self) -> Result<(), ProviderError> {
+    Ok(())
+  }
+}
+
+fn failing_reload_builtin(
+  artifact: &str,
+  plugin: &str,
+  loaded: Arc<Mutex<Vec<String>>>,
+) -> BuiltinArtifact {
+  BuiltinArtifact {
+    id: ArtifactId::new(artifact).expect("artifact id"),
+    version: "1.0.0".parse().expect("version"),
+    plugins: vec![BuiltinPlugin {
+      id: plugin_id(plugin),
+      node_kind: NodeKind::Singleton,
+      schema: behavior_schema(),
+      dependencies: Vec::new(),
+      conflicts: Vec::new(),
+      update_mode: UpdateMode::Reload,
+      provider: Arc::new(FailingReloadProvider {
+        name: plugin.to_owned(),
+        loaded,
+      }),
+    }],
+  }
+}
+
+/// A built-in in-place provider whose configure reports the restart or
+/// recovery indicator named by the `label` field.
+struct IndicatorConfigureProvider {
+  name: String,
+}
+
+struct IndicatorConfigureInstance {
+  name: String,
+}
+
+impl Provider for IndicatorConfigureProvider {
+  fn load(
+    &self,
+    _config: GenericValue,
+    _host: &ProviderHost,
+  ) -> Result<Box<dyn ProviderInstance>, ProviderError> {
+    Ok(Box::new(IndicatorConfigureInstance {
+      name: self.name.clone(),
+    }))
+  }
+}
+
+impl ProviderInstance for IndicatorConfigureInstance {
+  fn configure(&mut self, config: GenericValue) -> Result<(), ProviderError> {
+    let label = match &config {
+      GenericValue::Mapping(entries) => entries.iter().find_map(|(key, value)| {
+        if key == "label"
+          && let GenericValue::String(text) = value
+        {
+          Some(text.as_str())
+        } else {
+          None
+        }
+      }),
+      _ => None,
+    };
+    match label {
+      Some("restart") => Err(ProviderError::restart_required(format!(
+        "provider `{}` requires a restart",
+        self.name
+      ))),
+      Some("recover") => Err(ProviderError::recovery_required(format!(
+        "provider `{}` release failed",
+        self.name
+      ))),
+      _ => Ok(()),
+    }
+  }
+
+  fn reload(&mut self, _config: GenericValue) -> Result<(), ProviderError> {
+    Ok(())
+  }
+
+  fn observe(&mut self) -> ProviderObservation {
+    ProviderObservation {
+      state: format!("ready:{}", self.name),
+      new_ready: true,
+      old_ready: true,
+      failed: false,
+      restart_required: false,
+      recovery_required: false,
+    }
+  }
+
+  fn release(&mut self) -> Result<(), ProviderError> {
+    Ok(())
+  }
+}
+
+fn indicator_builtin(artifact: &str, plugin: &str) -> BuiltinArtifact {
+  BuiltinArtifact {
+    id: ArtifactId::new(artifact).expect("artifact id"),
+    version: "1.0.0".parse().expect("version"),
+    plugins: vec![BuiltinPlugin {
+      id: plugin_id(plugin),
+      node_kind: NodeKind::Singleton,
+      schema: behavior_schema(),
+      dependencies: Vec::new(),
+      conflicts: Vec::new(),
+      update_mode: UpdateMode::InPlace,
+      provider: Arc::new(IndicatorConfigureProvider {
+        name: plugin.to_owned(),
+      }),
+    }],
+  }
+}
+
 // --- harness ------------------------------------------------------------
 
 struct Harness {
@@ -1787,6 +1978,369 @@ fn plugin_views_report_provider_candidates_schemas_and_update_modes() {
   assert_eq!(json[0]["id"], "demo");
 }
 
+#[test]
+fn a_missing_plugin_in_configuration_reports_not_loaded_missing() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  write_package(&package_dir, &mut manifest, &key);
+  let (manager, _root) = config_manager(
+    directory.path(),
+    &key,
+    package_dir,
+    r#"{"demo.alpha": {"label": "alpha"}, "absent.plugin": {"label": "portable"}}"#,
+    JsonFormat::default(),
+    "state",
+  );
+  // Before any provider exists the plugin is missing; the configuration stays
+  // portable and produces no validation warning.
+  let view = manager
+    .plugin_view(&plugin("absent.plugin"))
+    .expect("a missing plugin has a view");
+  assert_eq!(
+    view.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::Missing
+    }
+  );
+  assert!(view.candidates.is_empty());
+  assert!(view.effective_provider.is_none());
+  assert!(manager.configuration_view().diagnostics.is_empty());
+  assert_eq!(
+    manager.configuration_view().missing_plugins,
+    vec![plugin("absent.plugin"), plugin("demo.alpha")]
+  );
+  // Installing the artifact resolves demo.alpha while the unprovided plugin
+  // keeps its Missing view.
+  run(&manager, install("demo"));
+  assert_eq!(
+    manager
+      .plugin_view(&plugin("demo.alpha"))
+      .expect("demo alpha view")
+      .status,
+    PluginStatus::Loaded
+  );
+  let missing = manager
+    .plugin_view(&plugin("absent.plugin"))
+    .expect("missing plugin view");
+  assert_eq!(
+    missing.status,
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::Missing
+    }
+  );
+  assert!(
+    manager
+      .plugin_views()
+      .iter()
+      .any(|view| view.plugin_id == plugin("absent.plugin"))
+  );
+}
+
+// --- configuration results, deferred revert, and failure reporting ------
+
+#[test]
+fn a_configure_result_carries_restart_and_recovery_indicators() {
+  for (label, restart, recovery) in [("restart", true, false), ("recover", false, true)] {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let key = generate_signing_key().expect("key");
+    let config_root = directory.path().join("config.json");
+    fs::write(
+      &config_root,
+      serde_json::json!({"demo.alpha": {"label": "one"}}).to_string(),
+    )
+    .expect("config");
+    let manager = Manager::open(ManagerConfig {
+      root: directory.path().join("state"),
+      host: host(),
+      trust: trust_for(&key),
+      sources: sources(Vec::new()),
+      config: Some(ConfigSetup {
+        format: Arc::new(JsonFormat::default()),
+        roots: vec![config_root.clone()],
+      }),
+      builtins: vec![indicator_builtin("builtin-demo", "demo.alpha")],
+      kernel: None,
+      events: None,
+    })
+    .expect("manager");
+    assert_eq!(view_status(&manager, "demo.alpha"), PluginStatus::Loaded);
+    let mut candidate = manager.compose_configuration().expect("compose");
+    candidate
+      .apply_raw(RawEdit {
+        file: config_root.clone(),
+        text: serde_json::json!({"demo.alpha": {"label": label}}).to_string(),
+        revealed: false,
+      })
+      .expect("edit");
+    let handle = manager.apply_configuration(&candidate).expect("apply");
+    let result = handle.result();
+    assert_eq!(
+      result.outcome,
+      OperationOutcome::Failed,
+      "{label}: {result:?}"
+    );
+    // The provider reported the indicator on configuration; the configure
+    // result carries it instead of dropping it.
+    assert_eq!(result.restart_required, restart, "{label}: {result:?}");
+    assert_eq!(result.recovery_required, recovery, "{label}: {result:?}");
+    let outcome = outcome_for(&result, "demo.alpha");
+    assert_eq!(outcome.restart_required, restart, "{label}");
+    assert_eq!(outcome.recovery_required, recovery, "{label}");
+  }
+}
+
+/// A dynamic artifact that supplies a second provider candidate for the
+/// built-in plugin `demo.alpha`, so a selection operation affects that plugin.
+fn other_candidate_manifest(id: &str, version: &str) -> Manifest {
+  let mut plugin = plugin_manifest(
+    "demo.alpha",
+    NodeKind::Singleton,
+    "fibrae_provider_v1_alpha",
+    UpdateMode::Reload,
+  );
+  plugin.schema = behavior_schema();
+  make_manifest(id, version, vec![plugin])
+}
+
+#[test]
+fn a_failed_deferred_selection_restores_the_previous_configuration() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("other");
+  let mut other = other_candidate_manifest("other", "1.0.0");
+  write_package(&package_dir, &mut other, &key);
+  let config_root = directory.path().join("config.json");
+  fs::write(
+    &config_root,
+    serde_json::json!({"demo.alpha": {"label": "one"}}).to_string(),
+  )
+  .expect("config");
+  let loaded = Arc::new(Mutex::new(Vec::new()));
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: host(),
+    trust: trust_for(&key),
+    sources: sources(vec![package_dir]),
+    config: Some(ConfigSetup {
+      format: Arc::new(JsonFormat::default()),
+      roots: vec![config_root.clone()],
+    }),
+    builtins: vec![failing_reload_builtin(
+      "builtin-demo",
+      "demo.alpha",
+      Arc::clone(&loaded),
+    )],
+    kernel: None,
+    events: None,
+  })
+  .expect("manager");
+  let before = manager.configuration_view();
+  assert_eq!(view_status(&manager, "demo.alpha"), PluginStatus::Loaded);
+  // A configuration change on disk is recomposed when the next selection
+  // operation runs; the effective built-in provider's reload then fails
+  // during poll.
+  fs::write(
+    &config_root,
+    serde_json::json!({"demo.alpha": {"label": "two"}}).to_string(),
+  )
+  .expect("rewrite config");
+  let handle = manager.execute(install("other"), None).expect("install");
+  assert_eq!(handle.state(), OperationState::InProgress);
+  let mut result = handle.result();
+  assert_eq!(result.outcome, OperationOutcome::Applied);
+  for _ in 0..10 {
+    if handle.state() == OperationState::Completed {
+      break;
+    }
+    result = handle.poll().expect("poll");
+  }
+  assert_eq!(result.outcome, OperationOutcome::Failed, "{result:?}");
+  assert_eq!(result.operation, "install");
+  // The deferred failure restores the pre-operation configuration, not the
+  // candidate recomposed from disk.
+  let after = manager.configuration_view();
+  assert_eq!(after.semantic_hash, before.semantic_hash);
+  assert_eq!(
+    manager.configuration_status().applied_hash,
+    before.applied_hash
+  );
+  assert_eq!(manager.configuration_status().saved_hash, before.saved_hash);
+  assert!(!manager.configuration_status().unsaved);
+  assert_eq!(view_status(&manager, "demo.alpha"), PluginStatus::Loaded);
+}
+
+#[test]
+fn a_failed_deferred_reload_emits_no_success_event_and_no_artifact_changes() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let config_root = directory.path().join("config.json");
+  fs::write(
+    &config_root,
+    serde_json::json!({"demo.alpha": {"label": "one"}}).to_string(),
+  )
+  .expect("config");
+  let sink = Arc::new(RecordingSink::default());
+  let loaded = Arc::new(Mutex::new(Vec::new()));
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: host(),
+    trust: trust_for(&key),
+    sources: sources(Vec::new()),
+    config: Some(ConfigSetup {
+      format: Arc::new(JsonFormat::default()),
+      roots: vec![config_root.clone()],
+    }),
+    builtins: vec![failing_reload_builtin(
+      "builtin-demo",
+      "demo.alpha",
+      Arc::clone(&loaded),
+    )],
+    kernel: None,
+    events: Some(Arc::clone(&sink) as Arc<dyn EventSink>),
+  })
+  .expect("manager");
+  assert!(event_codes(&sink).is_empty());
+  let mut candidate = manager.compose_configuration().expect("compose");
+  candidate
+    .apply_raw(RawEdit {
+      file: config_root.clone(),
+      text: serde_json::json!({"demo.alpha": {"label": "two"}}).to_string(),
+      revealed: false,
+    })
+    .expect("edit");
+  let handle = manager.apply_configuration(&candidate).expect("apply");
+  assert_eq!(handle.state(), OperationState::InProgress);
+  let mut result = handle.result();
+  for _ in 0..10 {
+    if handle.state() == OperationState::Completed {
+      break;
+    }
+    result = handle.poll().expect("poll");
+  }
+  assert_eq!(result.outcome, OperationOutcome::Failed, "{result:?}");
+  // A failed deferred operation emits no success events.
+  assert!(event_codes(&sink).is_empty(), "{:?}", event_codes(&sink));
+}
+
+#[test]
+fn a_failed_deferred_selection_emits_no_success_events_or_selection_changes() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("other");
+  let mut other = other_candidate_manifest("other", "1.0.0");
+  write_package(&package_dir, &mut other, &key);
+  let config_root = directory.path().join("config.json");
+  fs::write(
+    &config_root,
+    serde_json::json!({"demo.alpha": {"label": "one"}}).to_string(),
+  )
+  .expect("config");
+  let sink = Arc::new(RecordingSink::default());
+  let loaded = Arc::new(Mutex::new(Vec::new()));
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: host(),
+    trust: trust_for(&key),
+    sources: sources(vec![package_dir]),
+    config: Some(ConfigSetup {
+      format: Arc::new(JsonFormat::default()),
+      roots: vec![config_root.clone()],
+    }),
+    builtins: vec![failing_reload_builtin(
+      "builtin-demo",
+      "demo.alpha",
+      Arc::clone(&loaded),
+    )],
+    kernel: None,
+    events: Some(Arc::clone(&sink) as Arc<dyn EventSink>),
+  })
+  .expect("manager");
+  fs::write(
+    &config_root,
+    serde_json::json!({"demo.alpha": {"label": "two"}}).to_string(),
+  )
+  .expect("rewrite config");
+  let handle = manager.execute(install("other"), None).expect("install");
+  let mut result = handle.result();
+  for _ in 0..10 {
+    if handle.state() == OperationState::Completed {
+      break;
+    }
+    result = handle.poll().expect("poll");
+  }
+  assert_eq!(result.outcome, OperationOutcome::Failed, "{result:?}");
+  // The failed selection emits no success event and reports no artifact
+  // change; the package remains installed so a retry is possible.
+  assert!(event_codes(&sink).is_empty(), "{:?}", event_codes(&sink));
+  assert!(result.artifact_changes.is_empty(), "{result:?}");
+  assert_eq!(result.package_changes.len(), 1, "{result:?}");
+  assert_eq!(result.package_changes[0].action, ChangeAction::Installed);
+  let state = read_state(directory.path(), "state");
+  assert!(state["selected"].as_object().expect("selected").is_empty());
+}
+
+#[test]
+fn a_failed_uninstall_release_keeps_the_selection_and_reports_recovery_required() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  write_package(&package_dir, &mut manifest, &key);
+  let config_root = directory.path().join("config.json");
+  fs::write(
+    &config_root,
+    serde_json::json!({"demo.alpha": {"label": "one", "fail_release": true}}).to_string(),
+  )
+  .expect("config");
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: host(),
+    trust: trust_for(&key),
+    sources: sources(vec![package_dir]),
+    config: Some(ConfigSetup {
+      format: Arc::new(JsonFormat::default()),
+      roots: vec![config_root.clone()],
+    }),
+    builtins: Vec::new(),
+    kernel: None,
+    events: None,
+  })
+  .expect("manager");
+  let installed = manager.execute(install("demo"), None).expect("install");
+  assert_eq!(installed.state(), OperationState::Completed);
+  let result = run(
+    &manager,
+    Request::Uninstall {
+      id: "demo".into(),
+      cascade: false,
+    },
+  );
+  assert_eq!(result.outcome, OperationOutcome::Failed, "{result:?}");
+  assert_eq!(result.operation, "uninstall");
+  assert!(result.recovery_required, "{result:?}");
+  let outcome = outcome_for(&result, "demo.alpha");
+  assert_eq!(outcome.action, PluginAction::Failed);
+  assert!(outcome.recovery_required);
+  // The failed uninstall keeps the selection, the package, and its files; a
+  // retry can remove the artifact once the code handle drains.
+  let packages = manager.package_views().expect("packages");
+  assert_eq!(packages.len(), 1);
+  assert!(packages[0].selected);
+  let state = read_state(directory.path(), "state");
+  assert_eq!(state["selected"]["demo"], "1.0.0");
+  assert_eq!(harness_handles(&manager, "demo"), 1);
+  assert_eq!(
+    view_status(&manager, "demo.alpha"),
+    PluginStatus::NotLoaded {
+      reason: NotLoadedReason::RecoveryRequired
+    }
+  );
+  let history = manager.history();
+  assert!(!history.last().expect("history").succeeded);
+}
+
 // --- configuration facade ----------------------------------------------
 
 fn config_setup(directory: &Path, text: &str, format: JsonFormat) -> (ConfigSetup, PathBuf) {
@@ -2220,6 +2774,81 @@ fn a_first_load_with_invalid_configuration_is_not_loaded_and_carries_diagnostics
 // --- durable state, history, recovery -----------------------------------
 
 #[test]
+fn an_applied_but_unsaved_configuration_is_lost_on_restart() {
+  let directory = tempfile::tempdir().expect("tempdir");
+  let key = generate_signing_key().expect("key");
+  let package_dir = directory.path().join("available").join("demo");
+  let mut manifest = manifest("demo", "1.0.0");
+  write_package(&package_dir, &mut manifest, &key);
+  let (manager, root) = config_manager(
+    directory.path(),
+    &key,
+    package_dir.clone(),
+    demo_config(),
+    JsonFormat::default(),
+    "state",
+  );
+  run(&manager, install("demo"));
+  let saved = manager.configuration_status();
+  let saved_view = manager.configuration_view();
+  let mut candidate = manager.compose_configuration().expect("compose");
+  candidate
+    .apply_raw(RawEdit {
+      file: root.clone(),
+      text: serde_json::json!({"demo.alpha": {"label": "unsaved"}}).to_string(),
+      revealed: false,
+    })
+    .expect("edit");
+  let handle = manager.apply_configuration(&candidate).expect("apply");
+  let mut result = handle.result();
+  for _ in 0..10 {
+    if handle.state() == OperationState::Completed {
+      break;
+    }
+    result = handle.poll().expect("poll");
+  }
+  assert_eq!(result.outcome, OperationOutcome::Applied);
+  let applied = manager.configuration_status();
+  assert!(applied.unsaved);
+  assert_ne!(applied.applied_hash, saved.applied_hash);
+  assert_eq!(applied.saved_hash, saved.saved_hash);
+  // Restart on the same root without saving: configuration comes from disk.
+  drop(manager);
+  let manager = Manager::open(ManagerConfig {
+    root: directory.path().join("state"),
+    host: host(),
+    trust: trust_for(&key),
+    sources: sources(vec![package_dir]),
+    config: Some(ConfigSetup {
+      format: Arc::new(JsonFormat::default()),
+      roots: vec![root.clone()],
+    }),
+    builtins: Vec::new(),
+    kernel: None,
+    events: None,
+  })
+  .expect("manager reopens");
+  let reopened = manager.configuration_status();
+  assert_eq!(reopened.applied_hash, saved.applied_hash);
+  assert_eq!(reopened.saved_hash, saved.saved_hash);
+  assert!(!reopened.unsaved);
+  let view = manager.configuration_view();
+  assert_eq!(view.semantic_hash, saved_view.semantic_hash);
+  let effective = view
+    .effective
+    .get(&plugin("demo.alpha"))
+    .expect("effective");
+  let fibrae_config::EffectiveConfiguration::Singleton(value) = effective else {
+    panic!("demo.alpha is a singleton");
+  };
+  assert_eq!(
+    value.get(&fibrae_config::ConfigPath::key("label")),
+    Ok(&Value::String("alpha".into())),
+    "the unsaved candidate is not applied"
+  );
+}
+
+#[test]
 fn manager_state_and_history_survive_a_restart() {
   let harness = harness();
   run(&harness.manager, install_version("demo", "1.0.0"));
@@ -2598,7 +3227,7 @@ fn a_missing_state_file_with_a_backup_requires_recovery() {
 }
 
 #[test]
-fn a_corrupt_state_without_a_backup_reports_corrupt_state() {
+fn a_damaged_state_without_a_backup_reports_recovery_required() {
   let harness = harness();
   drop(harness.manager);
   let state_root = harness.directory.path().join("state");
@@ -2614,8 +3243,49 @@ fn a_corrupt_state_without_a_backup_reports_corrupt_state() {
     events: None,
   })
   .err()
-  .expect("corrupt state");
-  assert_eq!(error.code(), "corrupt_state");
+  .expect("damaged state");
+  // Damaged durable state reports recovery required even without a backup.
+  assert_eq!(error.code(), "recovery_required");
+}
+
+#[test]
+fn invalid_persisted_plugin_ids_report_corrupt_state() {
+  let harness = harness();
+  drop(harness.manager);
+  let state_root = harness.directory.path().join("state");
+  fs::write(
+    state_root.join("state.json"),
+    serde_json::json!({
+      "revision": 1,
+      "choices": {
+        "Not A Plugin": {
+          "source": "builtin",
+          "artifact": "builtin-demo",
+          "plugin_id": "demo.alpha"
+        }
+      }
+    })
+    .to_string(),
+  )
+  .expect("write state");
+  let manager = Manager::open(ManagerConfig {
+    root: state_root,
+    host: host(),
+    trust: trust_for(&harness.key),
+    sources: sources(Vec::new()),
+    config: None,
+    builtins: Vec::new(),
+    kernel: None,
+    events: None,
+  })
+  .expect("state with an invalid persisted plugin ID still opens");
+  let diagnostics = manager.diagnostics();
+  assert!(
+    diagnostics
+      .iter()
+      .any(|diagnostic| diagnostic.code == "corrupt_state"),
+    "{diagnostics:?}"
+  );
 }
 
 #[test]
@@ -3305,6 +3975,22 @@ fn a_busy_manager_rejects_reentrant_and_other_manager_mutations() {
       None,
     );
     assert_eq!(reentrant.expect_err("busy").code(), "busy");
+    // Views read the cached snapshots while the loader is out; they never
+    // block on or deadlock behind the provider callback.
+    let views = manager.plugin_views();
+    assert_eq!(
+      views
+        .iter()
+        .find(|view| view.plugin_id == plugin("demo.alpha"))
+        .map(|view| view.status),
+      Some(PluginStatus::NotLoaded {
+        reason: NotLoadedReason::Disabled
+      })
+    );
+    let artifacts = manager.artifact_views();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].id.as_str(), "builtin-demo");
+    assert!(manager.declaration_chains().is_empty());
     // A second manager on the same root reports Busy too.
     let error = second
       .execute(

@@ -32,19 +32,28 @@ interface is an application that composes this crate.
   `ManagerConfig`.
 - Durable state writes are atomic and keep the previous revision as
   `state.json.bak`. The recovery journal holds only `{ operation, target }`: no
-  fingerprint, configuration value, or secret. A damaged state file or journal
-  reports `recovery_required`; an interrupted journal restores the backup and
-  appends a `recover` history entry. Runtime reload state is never persisted.
-  History is bounded by `HISTORY_LIMIT`.
-- Mutations are serialized. A reentrant call while an operation is in progress
-  reports `busy`, and no manager lock is held across a provider callback. A
-  second manager on the same root observes the same lock.
+  fingerprint, configuration value, or secret. A damaged state file, with or
+  without a backup, or a damaged journal reports `recovery_required`; an
+  interrupted journal restores the backup and appends a `recover` history
+  entry. Invalid persisted content such as an unparseable plugin ID reports
+  `corrupt_state`. Runtime reload state is never persisted. History is bounded
+  by `HISTORY_LIMIT`.
+- Mutations are serialized. Durable-state mutations are serialized by the
+  cross-manager state lock, and no in-memory manager lock is held across a
+  provider callback: the loader is taken out for the duration of any call that
+  invokes a provider, while views read the cached plugin, artifact, and
+  registry snapshots. A reentrant call while an operation is in progress
+  reports `busy`, and a second manager on the same root observes the same
+  state lock.
 - Deferred operations commit durable state exactly once, at completion. A
   deferred reload writes no state, no journal removal, no events, and no revision
   bump until `poll()` observes the handoff complete; a failed deferred reload
-  restores the previous runtime and the previous configuration. An uninstall
-  waits until no code handle remains for the artifact; its files stay in the
-  store and the package stays listed until the wait completes.
+  restores the previous runtime and the previous configuration, including for a
+  deferred selection, provider switch, or enablement. A failed deferred
+  operation emits no success events and reports only factual package changes.
+  An uninstall waits until no code handle remains for the artifact; its files
+  stay in the store and the package stays listed until the wait completes. A
+  failed release keeps the selection and reports `recovery_required`.
 - Provider selection persists the choice and switches the effective provider
   without changing the package selection. Selecting the effective provider
   again warns and changes nothing; a provider that is not a candidate for the

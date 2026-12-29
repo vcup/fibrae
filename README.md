@@ -30,12 +30,14 @@ use two-space indentation. Crates are not published to crates.io and set
 | `fibrae-artifacts-test-fixture` | Native multi-plugin fixture for tests and examples |
 | `fibrae-integration-tests` | Test-only cross-crate integration tests at the highest seam |
 
-Dependency direction is enforced by tests: the kernel, ABI, and config layers
-are leaves; format adapters depend only on `fibrae-config`; the loader and
-manager have no format or UI dependency; the KDL adapter does not depend on
-artifacts or the manager. The kernel, ABI, artifacts, distribution, loader,
-manager, and watcher closures contain no KDL or YAML crate, and no crate other
-than the optional watcher depends on an OS-notification crate.
+Dependency direction is enforced by tests: the kernel and ABI are
+dependency-free leaves; `fibrae-config` depends on `blake3` for hashes and
+optionally on `serde`; format adapters depend only on `fibrae-config` and
+their parser; the loader and manager have no format or UI dependency; the KDL
+adapter does not depend on artifacts or the manager. The kernel, ABI,
+artifacts, distribution, loader, manager, and watcher closures contain no KDL
+or YAML crate, and no crate other than the optional watcher depends on an
+OS-notification crate.
 
 ## Build and test
 
@@ -58,6 +60,8 @@ Headless examples:
 
 ```bash
 cargo run -p fibrae-manager --example headless
+cargo build -p fibrae-artifacts-test-fixture
+cargo run -p fibrae-loader --example minimal
 cargo run -p fibrae-kdl --example edit
 cargo run -p fibrae-yaml --example edit
 ```
@@ -68,8 +72,11 @@ minimal JSON configuration format: preview with a transient fingerprint, direct
 execute with polling, provider selection, plugin enablement, configuration
 apply and save, update, rollback, uninstall, and a serializable view model
 showing how a future UI would consume plugin, artifact, package, declaration,
-diagnostic, history, configuration, and event views. The adapter examples edit
-a commented KDL/YAML document without reformatting it.
+diagnostic, history, configuration, and event views. The minimal loader example
+is a dynamic-only host with no business providers: it registers one dynamic
+artifact, reconciles one plugin configuration, prints plugin views and status,
+and releases the code handle. The adapter examples edit a commented KDL/YAML
+document without reformatting it.
 
 ## Design
 

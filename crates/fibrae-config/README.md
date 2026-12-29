@@ -2,9 +2,11 @@
 
 Format-neutral configuration model: values, plugin identity and registry,
 schemas, composition, declaration chains, secrets, hashes, diagnostics, and
-edit contracts. It has no format parser dependency and does not depend on the
-loader, artifacts, or the manager, so composition and schema validation work
-without loading artifacts. `fibrae-kdl` implements its configuration format and
+edit contracts. It depends on `blake3` for the source-set and semantic hashes
+and has an optional `serde` feature for schemas, composition views, and edit
+types. It has no format parser dependency and does not depend on the loader,
+artifacts, or the manager, so composition and schema validation work without
+loading artifacts. `fibrae-kdl` implements its configuration format and
 candidate traits; `fibrae-yaml` implements its document and store traits.
 
 - Values are ordered: null, bool, integer, float, string, sequence, and

@@ -36,4 +36,16 @@ The crate has no configuration-format, UI, network, or Git dependency.
 cargo test -p fibrae-loader --offline
 ```
 
+## Examples
+
+`examples/minimal.rs` is a minimal dynamic-only host: it embeds no business
+providers, registers one dynamic artifact around the native test fixture,
+reconciles one plugin configuration, prints plugin views and status, and
+removes the artifact to release its code handle.
+
+```bash
+cargo build -p fibrae-artifacts-test-fixture
+cargo run -p fibrae-loader --example minimal
+```
+
 See the crate documentation (`cargo doc -p fibrae-loader --open`) and the ADRs under `docs/adr/` for design context.

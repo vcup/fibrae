@@ -51,8 +51,12 @@ pub(crate) fn trim_history(history: &mut Vec<HistoryEntry>) {
   }
 }
 
-/// Load durable state, refusing to guess when a backup is present but the
-/// current file is missing or damaged.
+/// Load durable state, refusing to guess when the current file is missing or
+/// damaged.
+///
+/// A damaged state file always reports recovery required: the manager never
+/// overwrites it or guesses what it held. Invalid persisted content, such as
+/// an unparseable plugin ID, is reported as corrupt state when it is used.
 pub(crate) fn load_state(root: &Path) -> Result<State, ManagerError> {
   let path = root.join(STATE_FILE);
   let backup = root.join(STATE_BACKUP_FILE);
@@ -68,8 +72,8 @@ pub(crate) fn load_state(root: &Path) -> Result<State, ManagerError> {
               backup.display()
             )));
           }
-          return Err(ManagerError::CorruptState(format!(
-            "{}: {error}",
+          return Err(ManagerError::RecoveryRequired(format!(
+            "{}: {error}; no backup is available",
             path.display()
           )));
         }

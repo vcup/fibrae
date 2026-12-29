@@ -15,8 +15,9 @@
   In configuration, a namespace block groups child namespaces, plugin nodes,
   and includes; it carries no configuration of its own, takes no properties or
   arguments, and may open with the line comment `// namespace: <full path>`.
-  The marker is a pure comment: reading ignores it, and only a structured save
-  corrects it.
+  The marker is a pure comment: reading ignores it. A structured edit corrects
+  a missing or mismatched marker in the in-memory candidate, and saving writes
+  the corrected text; unedited files are never rewritten.
 - **Instance**: a configuration occurrence of a plugin. An explicit instance is
   declared by a plugin node; a singleton with no declaration has an implicit
   instance whose values are the schema defaults. A dictionary node's first

@@ -23,3 +23,13 @@ revision of this repository instead of carrying copies.
 - The manager is a headless library. A UI is a consumer, not a dependency.
 - ADR bodies are immutable; decisions change through new ADRs or dated
   addenda.
+
+## Addendum (2026-12-29): config layer dependencies
+
+- [ADR-0007](0007-composed-configuration-and-secrets.md) added source-set and
+  semantic hashes to `fibrae-config`, so the config layer now depends on
+  `blake3` for hashing and has an optional `serde` feature for schema,
+  composition, and edit serialization. The kernel and ABI crates remain
+  dependency-free; `fibrae-config` has no format, runtime, or UI dependency.
+  The "dependency-free" claim above applies to the kernel and ABI, not to
+  `fibrae-config`.

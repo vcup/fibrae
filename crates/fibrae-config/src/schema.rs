@@ -242,6 +242,16 @@ impl FieldSchema {
   /// Validate this field's placement, mask, and default.
   pub fn validate_structure(&self) -> Result<(), SchemaError> {
     if self.secret {
+      // Only strings have a maskable representation: an integer, boolean,
+      // sequence, or mapping secret would be exposed verbatim by masked
+      // reads and raw reads, and would not be domain-separated in the
+      // semantic hash.
+      if !matches!(self.schema, ValueSchema::String { .. }) {
+        return Err(SchemaError::InvalidField {
+          field: self.name.clone(),
+          message: "a secret field must have a string schema".into(),
+        });
+      }
       self
         .mask
         .validate()

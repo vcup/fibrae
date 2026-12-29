@@ -20,6 +20,9 @@ real crates together:
   keeping the old configuration on failure.
 - `tests/reload_handoff.rs`: a provider reload handoff through manager
   `execute` and `poll` with the real multi-plugin fixture.
+- `tests/store_never_loads_code.rs`: installs and removes a package whose
+  payload is the real cdylib fixture through the package store and asserts the
+  fixture was never loaded (no event-log entries).
 - `tests/boundary.rs`: workspace-wide retired-vocabulary scan, boundary-test
   presence, and workspace version/publish inheritance.
 

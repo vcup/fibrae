@@ -280,6 +280,116 @@ fn namespace_blocks_reject_arguments_and_properties() {
 }
 
 #[test]
+fn there_are_no_plugin_or_group_wrappers() {
+  let directory = TempDir::new().expect("temp dir");
+  // `plugin` and `group` are not grammar: as unregistered node names they are
+  // ordinary opaque nodes whose subtrees are opaque, so nothing inside is a
+  // declaration.
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\nplugin {\n  webui port=1\n}\ngroup {\n  webui port=2\n}\n",
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  assert!(
+    candidate.composition().diagnostics().is_empty(),
+    "{:?}",
+    candidate.composition().diagnostics()
+  );
+  assert!(candidate.composition().declaration_chains().is_empty());
+  assert_eq!(
+    candidate
+      .composition()
+      .missing_plugins()
+      .iter()
+      .map(PluginId::as_str)
+      .collect::<Vec<_>>(),
+    ["group", "plugin"]
+  );
+}
+
+#[test]
+fn override_insert_and_remove_are_not_special_syntax() {
+  let directory = TempDir::new().expect("temp dir");
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\noverride {\n  webui port=1\n}\ninsert {\n  webui port=2\n}\nremove {\n  webui\n}\n",
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  assert!(
+    candidate.composition().diagnostics().is_empty(),
+    "{:?}",
+    candidate.composition().diagnostics()
+  );
+  assert!(candidate.composition().declaration_chains().is_empty());
+  let missing: Vec<&str> = candidate
+    .composition()
+    .missing_plugins()
+    .iter()
+    .map(PluginId::as_str)
+    .collect();
+  assert_eq!(missing, ["insert", "override", "remove"]);
+}
+
+#[test]
+fn there_is_no_include_once_syntax() {
+  let directory = TempDir::new().expect("temp dir");
+  write(directory.path(), "part.kdl", "webui port=1\n");
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\ninclude_once \"part.kdl\"\n",
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  // An `include_once` node is not an include: it stays opaque and the file is
+  // not expanded, so no declaration resolves.
+  assert!(candidate.composition().declaration_chains().is_empty());
+  assert!(
+    candidate
+      .composition()
+      .source_set()
+      .files
+      .iter()
+      .all(|file| file.path.ends_with("main.kdl")),
+    "{:?}",
+    candidate.composition().source_set().files
+  );
+  assert_eq!(
+    candidate
+      .composition()
+      .missing_plugins()
+      .iter()
+      .map(PluginId::as_str)
+      .collect::<Vec<_>>(),
+    ["include_once"]
+  );
+}
+
+#[test]
+fn include_inside_an_opaque_subtree_is_not_expanded() {
+  let directory = TempDir::new().expect("temp dir");
+  write(directory.path(), "part.kdl", "webui port=1\n");
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\nunknown {\n  include \"part.kdl\"\n}\n",
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  assert!(candidate.composition().declaration_chains().is_empty());
+  assert_eq!(candidate.composition().source_set().files.len(), 1);
+  assert_eq!(
+    candidate
+      .composition()
+      .missing_plugins()
+      .iter()
+      .map(PluginId::as_str)
+      .collect::<Vec<_>>(),
+    ["unknown"]
+  );
+}
+
+#[test]
 fn dotted_node_names_are_opaque() {
   let directory = TempDir::new().expect("temp dir");
   write(
@@ -560,6 +670,97 @@ fn explicit_missing_or_non_file_includes_are_errors() {
 }
 
 #[test]
+fn only_a_final_star_component_is_a_wildcard() {
+  let directory = TempDir::new().expect("temp dir");
+  // Each of these paths is literal: the entries exist with those exact names.
+  let names = ["**.kdl", "?.kdl", "[abc].kdl", "parts/*.kdl", "*.kdl.bak"];
+  write(directory.path(), "main.kdl", "version 1\n");
+  for (index, name) in names.iter().enumerate() {
+    write(
+      directory.path(),
+      name,
+      &format!("webui port={}\n", index + 1),
+    );
+  }
+  let include_text = names
+    .iter()
+    .map(|name| format!("include \"{name}\"\n"))
+    .collect::<String>();
+  write(
+    directory.path(),
+    "main.kdl",
+    &format!("version 1\n{include_text}"),
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  assert!(
+    candidate.composition().diagnostics().is_empty(),
+    "{:?}",
+    candidate.composition().diagnostics()
+  );
+  // Each literal include expands exactly one file, in declaration order.
+  assert_eq!(
+    candidate.composition().source_set().files.len(),
+    1 + names.len()
+  );
+  let webui = candidate
+    .composition()
+    .declaration_chains()
+    .iter()
+    .find(|chain| chain.plugin_id.as_str() == "webui")
+    .expect("webui chain");
+  assert_eq!(webui.declarations.len(), names.len());
+  let orders: Vec<usize> = webui
+    .declarations
+    .iter()
+    .map(|declaration| declaration.order)
+    .collect();
+  assert_eq!(orders, (0..names.len()).collect::<Vec<_>>());
+  // Every file contributed exactly one declaration and the last is effective.
+  assert!(
+    webui.declarations[..names.len() - 1]
+      .iter()
+      .all(|declaration| !declaration.effective)
+  );
+  assert!(webui.declarations[names.len() - 1].effective);
+}
+
+#[test]
+fn a_literal_filename_containing_a_star_is_matched_literally() {
+  let directory = TempDir::new().expect("temp dir");
+  // A file named `weird*.kdl` is a literal include path, not a wildcard: the
+  // final component is not exactly `*`.
+  write(directory.path(), "weird*.kdl", "webui port=7\n");
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\ninclude \"weird*.kdl\"\n",
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  assert!(
+    candidate.composition().diagnostics().is_empty(),
+    "{:?}",
+    candidate.composition().diagnostics()
+  );
+  assert_eq!(candidate.composition().source_set().files.len(), 2);
+  let webui = candidate
+    .composition()
+    .declaration_chains()
+    .iter()
+    .find(|chain| chain.plugin_id.as_str() == "webui")
+    .expect("webui chain");
+  assert_eq!(webui.declarations.len(), 1);
+  // The literal wildcard-looking file is not expanded as a directory wildcard.
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\ninclude \"weird*\"\n",
+  );
+  let candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  let found = codes(candidate.as_ref());
+  assert!(found.contains(&"missing_file".to_owned()), "{found:?}");
+}
+
+#[test]
 fn include_grammar_requires_one_string_argument_and_no_children() {
   let directory = TempDir::new().expect("temp dir");
   write(directory.path(), "child.kdl", "webui\n");
@@ -738,6 +939,115 @@ fn structured_delete_removes_the_declaration_and_keeps_the_block() {
     "version 1\naudio {\n  // namespace: audio\n  core\n}\n"
   );
   candidate.save().expect("save");
+}
+
+#[test]
+fn structured_delete_of_the_effective_declaration_reveals_the_previous_one() {
+  let directory = TempDir::new().expect("temp dir");
+  let main = write(directory.path(), "main.kdl", "version 1\nwebui port=1\n");
+  let extra = write(directory.path(), "extra.kdl", "webui port=2\n");
+  write(
+    directory.path(),
+    "main.kdl",
+    "version 1\nwebui port=1\ninclude \"extra.kdl\"\n",
+  );
+  let mut candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  // Two declarations across files; the included one is effective.
+  let webui = candidate
+    .composition()
+    .declaration_chains()
+    .iter()
+    .find(|chain| chain.plugin_id.as_str() == "webui")
+    .expect("webui chain");
+  assert_eq!(webui.declarations.len(), 2);
+  assert!(!webui.declarations[0].effective);
+  assert!(webui.declarations[1].effective);
+  assert_eq!(webui.declarations[0].file, main);
+  assert_eq!(webui.declarations[1].file, extra);
+  let effective_port = |candidate: &dyn ConfigurationCandidate| -> Value {
+    match candidate
+      .composition()
+      .effective_configuration(&PluginId::parse("webui").expect("id"), false)
+      .expect("effective")
+    {
+      fibrae_config::EffectiveConfiguration::Singleton(value) => value
+        .get(&fibrae_config::ConfigPath::key("port"))
+        .expect("port")
+        .clone(),
+      other => panic!("unexpected effective shape: {other:?}"),
+    }
+  };
+  assert_eq!(effective_port(candidate.as_ref()), Value::Integer(2));
+  // Deleting the effective declaration reveals the previous declaration.
+  let delete = structured(&extra, existing("webui"), EditChange::Delete);
+  let diff = candidate.apply_structured(delete).expect("delete");
+  assert!(diff.changed, "{diff:?}");
+  assert_eq!(candidate.read_raw(&extra, true).expect("extra"), "");
+  assert_eq!(effective_port(candidate.as_ref()), Value::Integer(1));
+  let webui = candidate
+    .composition()
+    .declaration_chains()
+    .iter()
+    .find(|chain| chain.plugin_id.as_str() == "webui")
+    .expect("webui chain");
+  assert_eq!(webui.declarations.len(), 1);
+  assert!(webui.declarations[0].effective);
+  assert_eq!(webui.declarations[0].file, main);
+  // Deleting the sole remaining declaration reveals the schema default.
+  let delete = structured(&main, existing("webui"), EditChange::Delete);
+  candidate.apply_structured(delete).expect("delete");
+  assert_eq!(effective_port(candidate.as_ref()), Value::Integer(8080));
+  let webui = candidate
+    .composition()
+    .declaration_chains()
+    .iter()
+    .find(|chain| chain.plugin_id.as_str() == "webui");
+  assert!(webui.is_none(), "{webui:?}");
+}
+
+#[test]
+fn structured_delete_of_a_singleton_reveals_the_schema_default() {
+  let directory = TempDir::new().expect("temp dir");
+  let main = write(
+    directory.path(),
+    "main.kdl",
+    "version 1\nwebui port=9000 name=only\n",
+  );
+  let mut candidate = compose_candidate(directory.path(), &["main.kdl"]);
+  let delete = structured(&main, existing("webui"), EditChange::Delete);
+  candidate.apply_structured(delete).expect("delete");
+  assert_eq!(
+    candidate.read_raw(&main, true).expect("main"),
+    "version 1\n"
+  );
+  let effective = candidate
+    .composition()
+    .effective_configuration(&PluginId::parse("webui").expect("id"), false)
+    .expect("effective");
+  let fibrae_config::EffectiveConfiguration::Singleton(value) = effective else {
+    panic!("webui is a singleton");
+  };
+  assert_eq!(
+    value.get(&fibrae_config::ConfigPath::key("port")),
+    Ok(&Value::Integer(8080))
+  );
+  assert_eq!(
+    value.get(&fibrae_config::ConfigPath::key("name")),
+    Ok(&Value::String("web".into()))
+  );
+  assert!(
+    candidate
+      .composition()
+      .declaration_chains()
+      .iter()
+      .all(|chain| chain.plugin_id.as_str() != "webui")
+  );
+  // The default was computed on read: no node was materialized in the
+  // candidate's file text, and the file on disk is untouched until save.
+  let text = candidate.read_raw(&main, true).expect("main");
+  assert_eq!(text, "version 1\n");
+  assert!(!text.contains("webui"), "{text}");
+  assert!(fs::read_to_string(&main).expect("main").contains("webui"));
 }
 
 #[test]

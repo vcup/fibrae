@@ -317,6 +317,79 @@ fn schemas_validate_defaults_and_structure() {
 }
 
 #[test]
+fn secret_fields_must_be_strings() {
+  let invalid = schema(
+    vec![
+      FieldSchema::new(
+        "token",
+        ValueSchema::String {
+          min_len: None,
+          max_len: None,
+        },
+      )
+      .with_default(Value::String("default".into()))
+      .secret(),
+      FieldSchema::new(
+        "retries",
+        ValueSchema::Integer {
+          min: None,
+          max: None,
+        },
+      )
+      .with_default(Value::Integer(3))
+      .secret(),
+    ],
+    AdditionalFields::Deny,
+  );
+  let error = invalid.validate_structure().expect_err("secret integer");
+  assert_eq!(error.code(), "invalid_field");
+  assert!(error.to_string().contains("retries"), "{error}");
+  assert!(error.to_string().contains("string"), "{error}");
+  // A nested mapping secret field is rejected too.
+  let nested = schema(
+    vec![
+      FieldSchema::new(
+        "tls",
+        ValueSchema::Mapping {
+          fields: vec![
+            FieldSchema::new("enabled", ValueSchema::Bool)
+              .with_default(Value::Bool(true))
+              .secret(),
+          ],
+          additional: AdditionalFields::Deny,
+        },
+      )
+      .with_default(Value::Mapping(Default::default()))
+      .child_only(),
+    ],
+    AdditionalFields::Deny,
+  );
+  assert!(nested.validate_structure().is_err());
+  // A secret on a non-string schema is rejected even before defaults are set.
+  let field = FieldSchema::new("count", ValueSchema::Bool).secret();
+  assert_eq!(
+    field.validate_structure().expect_err("secret bool").code(),
+    "invalid_field"
+  );
+  // A string secret is accepted.
+  let valid = schema(
+    vec![
+      FieldSchema::new(
+        "token",
+        ValueSchema::String {
+          min_len: None,
+          max_len: None,
+        },
+      )
+      .with_default(Value::String("default".into()))
+      .secret(),
+    ],
+    AdditionalFields::Deny,
+  );
+  valid.validate_structure().expect("string secret is valid");
+}
+
+#[test]
 fn placement_rules_allow_properties_for_scalars_only() {
   let scalar = FieldSchema::new(
     "name",

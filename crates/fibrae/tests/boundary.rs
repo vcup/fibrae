@@ -41,6 +41,7 @@ const FORBIDDEN: &[&str] = &[
   "fibrae-artifacts",
   "fibrae-loader",
   "fibrae-watcher",
+  "notify",
   "oneyaml",
   "clap",
   "reqwest",

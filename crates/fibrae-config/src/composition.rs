@@ -75,8 +75,12 @@ pub struct IncludeSite {
 }
 
 /// One file that contributed to a composition, in expansion order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+///
+/// A source file carries the raw file contents, which may include secret
+/// values, so it is not a transport view and is neither serializable nor
+/// printed by `Debug`: its `Debug` output names the path, root index, and
+/// include site only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SourceFile {
   /// File path.
   pub path: PathBuf,
@@ -88,9 +92,23 @@ pub struct SourceFile {
   pub include_site: Option<IncludeSite>,
 }
 
+impl fmt::Debug for SourceFile {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_struct("SourceFile")
+      .field("path", &self.path)
+      .field("content_len", &self.content.len())
+      .field("root_index", &self.root_index)
+      .field("include_site", &self.include_site)
+      .finish()
+  }
+}
+
 /// The ordered root files and their actual include expansion.
+///
+/// The source set carries raw file contents through its files, so it is not a
+/// transport view and has no serde implementation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SourceSet {
   /// Ordered root files.
   pub roots: Vec<PathBuf>,

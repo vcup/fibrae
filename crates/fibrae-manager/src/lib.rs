@@ -14,9 +14,12 @@
 //! [`OperationHandle`] whose state is [`OperationState::InProgress`] and whose
 //! [`OperationHandle::poll`] advances observations until completion.
 //!
-//! The manager serializes mutations. A reentrant call while an operation is in
-//! progress reports [`ManagerError::Busy`], and no internal manager lock is
-//! held while a provider callback runs.
+//! The manager serializes durable-state mutations with a cross-manager state
+//! lock. A reentrant call while an operation is in progress reports
+//! [`ManagerError::Busy`]. The loader is taken out of its slot for the
+//! duration of any call that invokes a provider callback, so no in-memory
+//! manager lock is held while provider code runs; views read the cached
+//! plugin, artifact, and registry snapshots during that window.
 //!
 //! No UI, CLI, configuration format parser, network client, or Git client is
 //! part of this crate's normal dependencies.
@@ -37,8 +40,8 @@ mod types;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex};
 
 use fibrae::RuntimeHandle;
 use fibrae_artifacts::{ArtifactHost, ArtifactSource};
@@ -111,7 +114,10 @@ pub(crate) struct Inner {
   pub(crate) config: Option<ConfigSetup>,
   pub(crate) events: Option<Arc<dyn EventSink>>,
   pub(crate) store: PackageStore,
-  pub(crate) loader: Mutex<Loader>,
+  /// The loader is taken out of this slot for the duration of any call that
+  /// invokes a provider callback, so no in-memory manager lock is held while
+  /// provider code runs. It is restored on success and on error.
+  pub(crate) loader: Mutex<Option<Loader>>,
   pub(crate) state: Mutex<State>,
   pub(crate) configuration: Mutex<ConfigurationState>,
   pub(crate) startup: Mutex<Vec<Diagnostic>>,
@@ -265,7 +271,7 @@ impl Manager {
       config: config_setup,
       events,
       store,
-      loader: Mutex::new(loader),
+      loader: Mutex::new(Some(loader)),
       state: Mutex::new(state),
       configuration: Mutex::new(configuration),
       startup: Mutex::new(startup),
@@ -586,22 +592,22 @@ impl Inner {
       .clone()
   }
 
-  /// Refresh cached views from the loader when it is not busy.
+  /// Refresh cached views from the loader when it is present.
+  ///
+  /// While an operation has the loader out for a provider callback, the
+  /// cached snapshots are returned unchanged; a view never blocks on a
+  /// provider callback.
   pub(crate) fn refresh_views(&self) {
-    let Ok(loader) = self.loader.try_lock() else {
+    let Ok(slot) = self.loader.try_lock() else {
       return;
     };
-    *self.views.lock().expect("manager views lock") = loader.plugin_views();
-    *self.artifacts.lock().expect("manager artifacts lock") = loader.artifacts();
-    *self.registry.lock().expect("manager registry lock") = loader.registry();
-    *self
-      .loader_diagnostics
-      .lock()
-      .expect("manager diagnostics lock") = loader_diagnostics(&loader.diagnostics());
+    let Some(loader) = slot.as_ref() else {
+      return;
+    };
+    self.cache_loader(loader);
   }
 
-  /// Update cached views after a loader mutation. Called with the loader lock
-  /// held; the loader guard is passed to avoid a second lock.
+  /// Update cached views after a loader mutation.
   pub(crate) fn cache_loader(&self, loader: &Loader) {
     *self.views.lock().expect("manager views lock") = loader.plugin_views();
     *self.artifacts.lock().expect("manager artifacts lock") = loader.artifacts();
@@ -622,35 +628,34 @@ impl Inner {
     }
   }
 
-  /// Lock the loader for a mutation. Reentrant calls report `Busy`; a
-  /// concurrent reader is waited for briefly.
-  pub(crate) fn lock_loader(&self) -> Result<MutexGuard<'_, Loader>, ManagerError> {
-    match self.loader.try_lock() {
-      Ok(guard) => Ok(guard),
-      Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-      Err(TryLockError::WouldBlock) => {
-        if self.busy.load(Ordering::SeqCst) {
-          // A provider callback may be reentering the manager; never block on
-          // a lock this operation already holds.
-          return Err(ManagerError::Busy);
-        }
-        for _ in 0..1_000 {
-          std::thread::yield_now();
-          if let Ok(guard) = self.loader.try_lock() {
-            return Ok(guard);
-          }
-        }
-        Err(ManagerError::Busy)
-      }
+  /// Run `run` with the loader taken out of its slot.
+  ///
+  /// No in-memory manager lock is held while `run` executes, so a provider
+  /// callback invoked through the loader may reenter the manager: a mutation
+  /// observes the busy flag or the state lock, and views read the cached
+  /// snapshots. A call while the loader is already out reports `Busy`. The
+  /// loader is restored on success and on panic.
+  pub(crate) fn with_loader<T>(
+    &self,
+    run: impl FnOnce(&mut Loader) -> T,
+  ) -> Result<T, ManagerError> {
+    let mut loader = self.take_loader()?;
+    let outcome = catch_unwind(AssertUnwindSafe(|| run(&mut loader)));
+    *self.loader.lock().expect("manager loader slot lock") = Some(loader);
+    match outcome {
+      Ok(value) => Ok(value),
+      Err(payload) => std::panic::resume_unwind(payload),
     }
   }
 
-  /// Blocking loader lock for the operation that owns the busy flag.
-  pub(crate) fn lock_loader_blocking(&self) -> MutexGuard<'_, Loader> {
-    match self.loader.lock() {
-      Ok(guard) => guard,
-      Err(poisoned) => poisoned.into_inner(),
-    }
+  /// Take the loader out of its slot; a call while it is out reports `Busy`.
+  fn take_loader(&self) -> Result<Loader, ManagerError> {
+    self
+      .loader
+      .lock()
+      .expect("manager loader slot lock")
+      .take()
+      .ok_or(ManagerError::Busy)
   }
 }
 
