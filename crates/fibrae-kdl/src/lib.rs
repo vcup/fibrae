@@ -37,6 +37,10 @@ use kdl::{
   KdlValue,
 };
 
+mod configuration;
+
+pub use configuration::{KdlConfiguration, KdlConfigurationFormat, SECRET_PLACEHOLDER};
+
 /// A parsed KDL document with format-preserving generic edits.
 #[derive(Clone, Debug)]
 pub struct KdlConfigDocument {
@@ -310,7 +314,7 @@ impl std::fmt::Display for KdlAddress {
 /// Compare two documents by content: formatting and identifier spelling are
 /// ignored, and floats compare by bits with NaN equal to itself so a value
 /// change cannot hide behind the crate's numeric normalization.
-fn semantic_eq(left: &KdlDocument, right: &KdlDocument) -> bool {
+pub(crate) fn semantic_eq(left: &KdlDocument, right: &KdlDocument) -> bool {
   let mut left = left.clone();
   let mut right = right.clone();
   left.clear_format_recursive();
@@ -397,7 +401,7 @@ fn node_at_mut<'a>(
 }
 
 /// Reject names that would not round-trip as a KDL identifier.
-fn validate_name(name: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), ConfigError> {
   if name.is_empty() {
     return Err(ConfigError::InvalidEdit(
       "KDL names must not be empty".into(),
@@ -442,20 +446,25 @@ fn is_disallowed_literal(character: char) -> bool {
   )
 }
 
-fn ends_with_line_break(text: &str) -> bool {
+pub(crate) fn ends_with_line_break(text: &str) -> bool {
   text.chars().last().is_some_and(is_kdl_newline)
 }
 
 /// Whether a node's terminator or trailing text already ends its line.
-fn node_ends_line(node: &KdlNode) -> bool {
+pub(crate) fn node_ends_line(node: &KdlNode) -> bool {
   node.format().is_some_and(|format| {
     ends_with_line_break(&format.terminator) || ends_with_line_break(&format.trailing)
   })
 }
 
 /// The indentation suffix of a leading-whitespace string, if it is whitespace.
-fn indent_of(leading: &str) -> String {
-  let suffix = leading.rsplit_once('\n').map_or("", |(_, suffix)| suffix);
+pub(crate) fn indent_of(leading: &str) -> String {
+  // Leading text without a line break is the indentation itself (for example
+  // the leading of a node inserted at the start of a line); only the suffix
+  // after the last line break is indentation when comments precede it.
+  let suffix = leading
+    .rsplit_once('\n')
+    .map_or(leading, |(_, suffix)| suffix);
   if suffix
     .chars()
     .all(|character| character == ' ' || character == '\t')
@@ -503,7 +512,7 @@ fn preserved_leading(leading: &str) -> String {
   }
 }
 
-fn set_node_leading(node: &mut KdlNode, leading: String) {
+pub(crate) fn set_node_leading(node: &mut KdlNode, leading: String) {
   if let Some(format) = node.format_mut() {
     format.leading = leading;
   } else {
@@ -514,7 +523,7 @@ fn set_node_leading(node: &mut KdlNode, leading: String) {
   }
 }
 
-fn set_document_leading(document: &mut KdlDocument, leading: String) {
+pub(crate) fn set_document_leading(document: &mut KdlDocument, leading: String) {
   if let Some(format) = document.format_mut() {
     format.leading = leading;
   } else {
@@ -525,7 +534,7 @@ fn set_document_leading(document: &mut KdlDocument, leading: String) {
   }
 }
 
-fn set_document_trailing(document: &mut KdlDocument, trailing: String) {
+pub(crate) fn set_document_trailing(document: &mut KdlDocument, trailing: String) {
   if let Some(format) = document.format_mut() {
     format.trailing = trailing;
   } else {
@@ -591,7 +600,7 @@ fn entry_comments(entry: &KdlEntry) -> String {
 }
 
 /// Remove a node at `position`, preserving comments and block layout.
-fn remove_node_at(document: &mut KdlDocument, position: usize) {
+pub(crate) fn remove_node_at(document: &mut KdlDocument, position: usize) {
   if position >= document.nodes().len() {
     return;
   }
@@ -648,7 +657,11 @@ fn remove_node_at(document: &mut KdlDocument, position: usize) {
 }
 
 /// Remove a named property entry, preserving any comments attached to it.
-fn remove_property(node: &mut KdlNode, key: &str, path: &ConfigPath) -> Result<(), ConfigError> {
+pub(crate) fn remove_property(
+  node: &mut KdlNode,
+  key: &str,
+  path: &ConfigPath,
+) -> Result<(), ConfigError> {
   let position = node
     .entries()
     .iter()
@@ -692,7 +705,7 @@ fn remove_property(node: &mut KdlNode, key: &str, path: &ConfigPath) -> Result<(
   Ok(())
 }
 
-fn node_indent(node: &KdlNode) -> String {
+pub(crate) fn node_indent(node: &KdlNode) -> String {
   node
     .format()
     .map(|format| indent_of(&format.leading))
@@ -733,7 +746,7 @@ fn set_scalar_node(
   )))
 }
 
-fn value_to_generic(value: &KdlValue) -> Result<Value, ConfigError> {
+pub(crate) fn value_to_generic(value: &KdlValue) -> Result<Value, ConfigError> {
   Ok(match value {
     KdlValue::String(text) => Value::String(text.clone()),
     KdlValue::Integer(number) => i64::try_from(*number)
@@ -745,18 +758,13 @@ fn value_to_generic(value: &KdlValue) -> Result<Value, ConfigError> {
   })
 }
 
-fn generic_to_kdl(value: &Value) -> Result<KdlValue, ConfigError> {
+pub(crate) fn generic_to_kdl(value: &Value) -> Result<KdlValue, ConfigError> {
   Ok(match value {
     Value::Null => KdlValue::Null,
     Value::Bool(flag) => KdlValue::Bool(*flag),
     Value::Integer(number) => KdlValue::Integer(i128::from(*number)),
     Value::Float(number) => KdlValue::Float(*number),
     Value::String(text) => KdlValue::String(text.clone()),
-    Value::Redacted => {
-      return Err(ConfigError::Unsupported(
-        "redacted values are display-only and cannot be written".into(),
-      ));
-    }
     Value::Sequence(_) | Value::Mapping(_) => {
       return Err(ConfigError::Unsupported(
         "KDL scalar edits accept scalar values; edit structure through node operations".into(),
@@ -836,7 +844,7 @@ fn new_entry(value: &KdlValue, leading: &str) -> KdlEntry {
   entry
 }
 
-fn replace_entry_value(entry: &mut KdlEntry, value: KdlValue) {
+pub(crate) fn replace_entry_value(entry: &mut KdlEntry, value: KdlValue) {
   let repr = value.to_string();
   entry.set_value(value);
   if let Some(format) = entry.format_mut() {
@@ -1407,7 +1415,7 @@ const TEMPORARY_NAME_ATTEMPTS: u64 = 16;
 /// Write `bytes` atomically: create a hidden, process-unique temporary file
 /// next to `path` without truncating an existing one, fsync it, and rename it
 /// over `path`. A failed write or rename removes the temporary file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
   let parent = path
     .parent()
     .ok_or_else(|| ConfigError::Io("path has no parent".into()))?;
