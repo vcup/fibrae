@@ -104,8 +104,8 @@ impl<T: ?Sized + Send + Sync + 'static, M: InterceptMeta> fmt::Debug for Key<T, 
 ///
 /// A `ServiceRef` is appropriate for a stateless or internally synchronized
 /// service. Resources that must not outlive their provider (stream handles,
-/// output bindings, artifact generations, database transactions) must be
-/// leased through a catalog or broker instead.
+/// output bindings, loaded artifact code, database transactions) must be
+/// owned through a catalog or broker instead.
 pub struct ServiceRef<T: ?Sized + Send + Sync + 'static> {
   inner: Arc<T>,
 }

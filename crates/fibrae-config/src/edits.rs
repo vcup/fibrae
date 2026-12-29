@@ -71,7 +71,7 @@ impl fmt::Debug for SecretEdit {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Keep => formatter.write_str("Keep"),
-      Self::Set(_) => formatter.write_str("Set(<redacted>)"),
+      Self::Set(_) => formatter.write_str("Set(<secret>)"),
       Self::Clear => formatter.write_str("Clear"),
     }
   }

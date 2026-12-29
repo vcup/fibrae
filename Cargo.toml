@@ -9,6 +9,7 @@ members = [
   "crates/fibrae-kdl",
   "crates/fibrae-yaml",
   "crates/fibrae-distribution",
+  "crates/fibrae-integration-tests",
   "crates/fibrae-loader",
   "crates/fibrae-manager",
   "crates/fibrae-watcher",
@@ -36,6 +37,7 @@ fibrae-config = { path = "crates/fibrae-config" }
 fibrae-kdl = { path = "crates/fibrae-kdl" }
 fibrae-yaml = { path = "crates/fibrae-yaml" }
 fibrae-distribution = { path = "crates/fibrae-distribution" }
+fibrae-integration-tests = { path = "crates/fibrae-integration-tests" }
 fibrae-loader = { path = "crates/fibrae-loader" }
 fibrae-manager = { path = "crates/fibrae-manager" }
 fibrae-watcher = { path = "crates/fibrae-watcher" }

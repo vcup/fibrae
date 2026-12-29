@@ -10,7 +10,7 @@ use crate::runtime::Runtime;
 ///
 /// Inverses are applied in last-in-first-out order on deactivation or rollback.
 /// The runtime does not verify that an inverse actually restores the prior
-/// state; that is an author witness obligation (ADR-0007).
+/// state; that is an author witness obligation.
 pub type Inverse = Box<dyn FnOnce(&mut InvCtx<'_>) -> Result<(), EffectError> + Send>;
 
 /// One reversible effect: a value returned to the caller and the inverse that

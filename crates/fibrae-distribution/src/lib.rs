@@ -653,7 +653,7 @@ fn verify_signature_bytes(
 pub fn generate_signing_key() -> Result<Vec<u8>, DistributionError> {
   let rng = ring::rand::SystemRandom::new();
   let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-    .map_err(|_| DistributionError::Signature("key generation failed".into()))?;
+    .map_err(|_| DistributionError::Signature("failed to generate signing key".into()))?;
   Ok(pkcs8.as_ref().to_vec())
 }
 

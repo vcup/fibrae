@@ -1,7 +1,7 @@
 //! Executable reference model of the paper's calculus and differential tests.
 //!
 //! The model is an independent, deliberately small implementation of the rules
-//! in ADR-0007 / the formal digest: one shared realm, a finite catalog of
+//! of the kernel's formal digest: one shared realm, a finite catalog of
 //! scripted components, and a deterministic rule order (fiber identity order).
 //! It shares no code with the runtime; the differential tests drive both with
 //! the same operation sequence and compare traces and snapshots step by step.

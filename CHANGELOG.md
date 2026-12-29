@@ -91,6 +91,13 @@ API, and artifact host lifecycle change without compatibility layers.
   manager operations and provider-owned code lifetime, multi-plugin manifest
   v2 and removed capabilities, the provider entry ABI and loader/manager split,
   and the optional watcher.
+- `fibrae-integration-tests`: test-only workspace crate with the highest-seam
+  integration tests: a temporary KDL configuration tree composed through the
+  manager configuration facade with a built-in provider and real signed
+  fixture packages, a watcher `ConfigSession` over real KDL files driven by
+  injected notifications, and a provider reload handoff through manager
+  `execute` and `poll`. It also scans every crate's sources and tests for
+  retired vocabulary and checks every workspace crate has a boundary test.
 
 ### Changed
 
@@ -114,6 +121,13 @@ API, and artifact host lifecycle change without compatibility layers.
 - `fibrae-manager`: configuration apply records history and events; a failed
   deferred reload restores the previous runtime and configuration; deferred
   operations commit durable state once, at completion.
+- Boundary tests: every workspace crate has a `tests/boundary.rs`; the
+  vocabulary scan covers plan/approval/confirmation/lease/generation/
+  capability/redacted and optional-enhancement terms in every crate's sources
+  and tests (the distribution removed-field rejection test is the only
+  allowlisted occurrence). The kernel forbidden crate list includes
+  `fibrae-loader` and `fibrae-watcher`; stale ADR citations in the kernel and
+  artifact boundary tests are repointed to the current ADRs.
 
 ### Removed
 

@@ -28,6 +28,7 @@ use two-space indentation. Crates are not published to crates.io and set
 | `fibrae-manager` | Headless manager: preview, direct execute, provider selection, configuration facade, history |
 | `fibrae-watcher` | Optional OS file watcher and configuration session |
 | `fibrae-artifacts-test-fixture` | Native multi-plugin fixture for tests and examples |
+| `fibrae-integration-tests` | Test-only cross-crate integration tests at the highest seam |
 
 Dependency direction is enforced by tests: the kernel, ABI, and config layers
 are leaves; format adapters depend only on `fibrae-config`; the loader and

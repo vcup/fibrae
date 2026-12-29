@@ -63,6 +63,20 @@ fn dependency_names(package: &Value, kinds: &[&str]) -> BTreeSet<String> {
     .collect()
 }
 
+/// The crate name of a resolve package ID.
+///
+/// A workspace path dependency ID ends in `#<version>`, not `#<name>@<version>`,
+/// so the name must come from the package list rather than the ID text.
+fn package_name<'a>(metadata: &'a Value, id: &str) -> &'a str {
+  metadata["packages"]
+    .as_array()
+    .expect("packages array")
+    .iter()
+    .find(|package| package["id"].as_str() == Some(id))
+    .map(|package| package["name"].as_str().expect("package name"))
+    .unwrap_or_else(|| panic!("package id {id} is in the workspace metadata"))
+}
+
 fn resolve<'a>(metadata: &'a Value, name: &str) -> &'a Value {
   metadata["resolve"]["nodes"]
     .as_array()
@@ -77,6 +91,7 @@ fn resolve<'a>(metadata: &'a Value, name: &str) -> &'a Value {
     .unwrap_or_else(|| panic!("resolve node for {name}"))
 }
 
+/// The closure of normal (non-dev) dependencies reachable from `root`.
 fn closure(metadata: &Value, root: &str) -> BTreeSet<String> {
   let mut seen: BTreeSet<String> = BTreeSet::new();
   let mut stack = vec![root.to_owned()];
@@ -93,9 +108,7 @@ fn closure(metadata: &Value, root: &str) -> BTreeSet<String> {
         .any(|kind| kind["kind"].as_str().is_none_or(|kind| kind == "normal"));
       if normal {
         let id = dependency["pkg"].as_str().expect("dep package id");
-        let package = id.rsplit_once('#').map_or(id, |(_, package)| package);
-        let package_name = package.split_once('@').map_or(package, |(name, _)| name);
-        stack.push(package_name.to_owned());
+        stack.push(package_name(metadata, id).to_owned());
       }
     }
   }
@@ -132,10 +145,69 @@ fn dependency_closure_has_no_forbidden_crate() {
     "ratatui",
     "crossterm",
     "egui",
+    "reqwest",
+    "ureq",
+    "git2",
+    "notify",
   ] {
     assert!(
       !closure.contains(forbidden),
       "{CRATE} dependency closure contains forbidden crate {forbidden}"
     );
+  }
+}
+
+#[test]
+fn public_api_and_tests_have_no_removed_vocabulary() {
+  let crate_dir = workspace_root().join("crates").join(CRATE);
+  let mut files = Vec::new();
+  collect(&crate_dir.join("src"), &mut files);
+  collect(&crate_dir.join("tests"), &mut files);
+  let forbidden_words = [
+    "plan",
+    "plans",
+    "approval",
+    "approvals",
+    "confirmation",
+    "confirmations",
+    "lease",
+    "leases",
+    "generation",
+    "generations",
+    "capability",
+    "capabilities",
+    "redacted",
+    "redaction",
+  ];
+  for (path, content) in &files {
+    if path.file_name().is_some_and(|name| name == "boundary.rs") {
+      continue;
+    }
+    for word in forbidden_words {
+      assert!(
+        !contains_word(content, word),
+        "{} must not contain the word {word:?}",
+        path.display()
+      );
+    }
+  }
+}
+
+fn contains_word(content: &str, word: &str) -> bool {
+  content
+    .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+    .any(|token| token == word)
+}
+
+fn collect(dir: &std::path::Path, files: &mut Vec<(PathBuf, String)>) {
+  for entry in std::fs::read_dir(dir).expect("read source directory") {
+    let entry = entry.expect("directory entry");
+    let path = entry.path();
+    if path.is_dir() {
+      collect(&path, files);
+    } else if path.extension().is_some_and(|extension| extension == "rs") {
+      let content = std::fs::read_to_string(&path).expect("read source file");
+      files.push((path, content));
+    }
   }
 }

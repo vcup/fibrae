@@ -1,4 +1,4 @@
-//! Dependency-boundary and public-API vocabulary tests (ADR-0007 §2, ADR-0012).
+//! Dependency-boundary and public-API vocabulary tests (ADR-0001, ADR-0007).
 //!
 //! The kernel must stay consumer-agnostic: no domain crate, no KDL, no native
 //! loading, no audio, no async runtime. These tests read the workspace's own
@@ -39,8 +39,19 @@ const FORBIDDEN: &[&str] = &[
   "fibrae-distribution",
   "fibrae-abi",
   "fibrae-artifacts",
+  "fibrae-loader",
+  "fibrae-watcher",
   "oneyaml",
   "clap",
+  "reqwest",
+  "ureq",
+  "git2",
+  "ratatui",
+  "crossterm",
+  "egui",
+  "iced",
+  "gtk",
+  "web-sys",
 ];
 
 /// Vocabulary that belongs to consumers, not to the kernel.
@@ -61,6 +72,8 @@ const FORBIDDEN_VOCABULARY: &[&str] = &[
   "audio",
   "filter chain",
   "stream url",
+  "around",
+  "loimi",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -251,12 +264,69 @@ fn kernel_public_api_has_no_domain_vocabulary() {
   }
 }
 
+/// Retired lifecycle, capability, and redaction vocabulary that must not
+/// appear in the kernel's sources or tests. The scanner's own list is the
+/// only place the words may appear.
+const RETIRED_VOCABULARY: &[&str] = &[
+  "plan",
+  "plans",
+  "approval",
+  "approvals",
+  "confirmation",
+  "confirmations",
+  "lease",
+  "leases",
+  "generation",
+  "generations",
+  "capability",
+  "capabilities",
+  "redacted",
+  "redaction",
+];
+
+#[test]
+fn kernel_sources_and_tests_have_no_retired_vocabulary() {
+  let crate_dir = workspace_root().join("crates").join(KERNEL);
+  let mut files = Vec::new();
+  collect(&crate_dir.join("src"), &mut files);
+  collect(&crate_dir.join("tests"), &mut files);
+  assert!(!files.is_empty(), "the kernel has source files to scan");
+  for (path, content) in &files {
+    if path.file_name().is_some_and(|name| name == "boundary.rs") {
+      continue;
+    }
+    for word in RETIRED_VOCABULARY {
+      let found = content
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .any(|token| token == *word);
+      assert!(
+        !found,
+        "kernel file {} must not contain the word {word:?}",
+        path.display()
+      );
+    }
+    let lower = content.to_ascii_lowercase();
+    for phrase in [
+      "optional-enhancement",
+      "optional enhancement",
+      "optional_enhancement",
+    ] {
+      assert!(
+        !lower.contains(phrase),
+        "kernel file {} must not mention {phrase:?}",
+        path.display()
+      );
+    }
+  }
+}
+
 #[test]
 fn kernel_public_vocabulary_is_the_adr_list() {
   // Every `pub` item name in the kernel's public surface must come from the
-  // ADR-0007 vocabulary or be a structural helper (error variants, snapshot
-  // fields, trait methods). This is a coarse guard against domain concepts
-  // entering the API; the exact public surface is reviewed in ADR-0007.
+  // reviewed kernel vocabulary (ADR-0001, ADR-0007) or be a structural helper
+  // (error variants, snapshot fields, trait methods). This is a coarse guard
+  // against domain concepts entering the API; the exact public surface is
+  // reviewed in ADR-0001 and ADR-0007.
   let allowed = [
     "runtime",
     "runtimehandle",
@@ -335,7 +405,7 @@ fn kernel_public_vocabulary_is_the_adr_list() {
       }
       assert!(
         allowed.contains(&name.as_str()),
-        "kernel source {} exposes public type or item {name:?} outside the ADR-0007 vocabulary",
+        "kernel source {} exposes public type or item {name:?} outside the reviewed kernel vocabulary",
         path.display()
       );
     }

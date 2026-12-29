@@ -64,6 +64,20 @@ fn dependency_names(package: &Value, kinds: &[&str]) -> BTreeSet<String> {
     .collect()
 }
 
+/// The crate name of a resolve package ID.
+///
+/// A workspace path dependency ID ends in `#<version>`, not `#<name>@<version>`,
+/// so the name must come from the package list rather than the ID text.
+fn package_name<'a>(metadata: &'a Value, id: &str) -> &'a str {
+  metadata["packages"]
+    .as_array()
+    .expect("packages array")
+    .iter()
+    .find(|package| package["id"].as_str() == Some(id))
+    .map(|package| package["name"].as_str().expect("package name"))
+    .unwrap_or_else(|| panic!("package id {id} is in the workspace metadata"))
+}
+
 fn resolve<'a>(metadata: &'a Value, name: &str) -> &'a Value {
   metadata["resolve"]["nodes"]
     .as_array()
@@ -78,6 +92,7 @@ fn resolve<'a>(metadata: &'a Value, name: &str) -> &'a Value {
     .unwrap_or_else(|| panic!("resolve node for {name}"))
 }
 
+/// The closure of normal (non-dev) dependencies reachable from `root`.
 fn closure(metadata: &Value, root: &str) -> BTreeSet<String> {
   let mut seen: BTreeSet<String> = BTreeSet::new();
   let mut stack = vec![root.to_owned()];
@@ -94,9 +109,7 @@ fn closure(metadata: &Value, root: &str) -> BTreeSet<String> {
         .any(|kind| kind["kind"].as_str().is_none_or(|kind| kind == "normal"));
       if normal {
         let id = dependency["pkg"].as_str().expect("dep package id");
-        let package = id.rsplit_once('#').map_or(id, |(_, package)| package);
-        let package_name = package.split_once('@').map_or(package, |(name, _)| name);
-        stack.push(package_name.to_owned());
+        stack.push(package_name(metadata, id).to_owned());
       }
     }
   }
@@ -185,6 +198,8 @@ fn retired_vocabulary() -> BTreeSet<&'static str> {
     "generations",
     "capability",
     "capabilities",
+    "redacted",
+    "redaction",
   ])
 }
 
@@ -211,6 +226,16 @@ fn retired_lifecycle_vocabulary_is_absent() {
         let lower = token.to_ascii_lowercase();
         if words.contains(lower.as_str()) {
           hits.push(format!("{}:{}: {token}", file.display(), index + 1));
+        }
+      }
+      let lower = line.to_ascii_lowercase();
+      for phrase in [
+        "optional-enhancement",
+        "optional enhancement",
+        "optional_enhancement",
+      ] {
+        if lower.contains(phrase) {
+          hits.push(format!("{}:{}: {phrase}", file.display(), index + 1));
         }
       }
     }

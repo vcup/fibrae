@@ -101,6 +101,7 @@ name = "fibrae-abi"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -121,6 +122,7 @@ name = "fibrae-artifacts-test-fixture"
 version = "0.0.0"
 dependencies = [
  "fibrae-abi",
+ "serde_json",
 ]
 
 [[package]]
@@ -143,6 +145,24 @@ dependencies = [
  "ring",
  "semver",
  "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "fibrae-integration-tests"
+version = "0.0.0"
+dependencies = [
+ "fibrae-abi",
+ "fibrae-artifacts",
+ "fibrae-artifacts-test-fixture",
+ "fibrae-config",
+ "fibrae-distribution",
+ "fibrae-kdl",
+ "fibrae-loader",
+ "fibrae-manager",
+ "fibrae-watcher",
+ "semver",
  "serde_json",
  "tempfile",
 ]
